@@ -1,0 +1,100 @@
+# JKA Server Browser & Chat
+
+A small server browser for **Star Wars Jedi Knight: Jedi Academy** (multiplayer,
+protocol 26), with a built-in chat client so you can talk on a server **without
+starting the game**.
+
+Everything is plain Python in two readable files, so you can check exactly what it does
+before running it:
+
+| File | What it is |
+|---|---|
+| [`jka_server_browser.py`](jka_server_browser.py) | The server browser (map, players, ping, server variables) |
+| [`jka_chat.py`](jka_chat.py) | The chat client: a minimal JKA network client plus the chat window |
+
+## Run it
+
+### Linux (one command)
+
+```sh
+git clone https://github.com/alphazuralix/JKA-SB-C.git && cd JKA-SB-C && ./run_browser.sh
+```
+
+Needs Python 3.8+ with Tk. If it is missing, the script tells you what to install:
+
+| Distro | Command |
+|---|---|
+| Debian / Ubuntu / Mint | `sudo apt install python3 python3-tk` |
+| Fedora | `sudo dnf install python3 python3-tkinter` |
+| Arch / Manjaro | `sudo pacman -S python tk` |
+
+`./run_chat.sh` starts the chat on its own, and `./install_menu.sh` adds both apps to
+your application menu.
+
+### Windows
+
+**From source** (needs [Python 3.8+](https://www.python.org/downloads/)):
+
+```powershell
+git clone https://github.com/alphazuralix/JKA-SB-C.git; cd JKA-SB-C; .\run_browser.bat
+```
+
+**Ready-made .exe:** download `JKA-Server-Browser.exe` from the
+[Releases](https://github.com/alphazuralix/JKA-SB-C/releases) page. Release files are
+built by GitHub Actions from this exact source (see
+[`.github/workflows/release.yml`](.github/workflows/release.yml)), and `SHA256SUMS.txt`
+lists their checksums. Windows SmartScreen may warn the first time because the .exe is
+not code-signed.
+
+Linux binaries that need no Python are on the Releases page too
+(`jka-tools-linux-x86_64.tar.gz`).
+
+## Features
+
+**Server browser**
+- Your own list of servers with map, gametype, players and ping, refreshed every 10 s
+- Click a server for details: colored hostname, player list with scores and pings, all
+  server variables
+- Add / remove / refresh, import / export the list (`.json`, or `.txt` with one
+  `ip:port name` per line)
+- Right-click or `Ctrl+C` copies `connect ip:port` for the game console
+- **Chat** button (or double-click a server) opens the chat for that server
+
+**Chat**
+- Joins the server as a **spectator** under the name you choose
+- Shows everyone's chat (with in-game colors), team chat, and server messages
+- Send to everyone or to your team, with message history (up/down arrows)
+- Live player list, auto-reconnect if the connection drops
+
+## What it does on your computer and network
+
+- It only talks to the game servers you add, over UDP. There are no other connections:
+  no telemetry, no update checks, no accounts.
+- The browser sends the standard `getstatus` query, the same one in-game server lists
+  use.
+- The chat connects like a normal game client and **shows up as a player** in spectator
+  mode, so it uses one player slot and others see your name. Some servers kick idle
+  spectators, and admins can tell it is not a real game client. Ask a server's admins
+  if you are unsure.
+- Settings are stored in `%APPDATA%\JKATracker\` on Windows and
+  `~/.config/JKATracker/` on Linux (`servers.json`, `chat.json`).
+
+## Build the executables yourself
+
+```sh
+python -m pip install pyinstaller
+python -m PyInstaller --onefile --windowed --name JKA-Server-Browser jka_server_browser.py
+python -m PyInstaller --onefile --windowed --name JKA-Chat jka_chat.py
+```
+
+The results are in `dist/`.
+
+## Credits and license
+
+The chat client's network code (packet compression, encoding and connection handshake)
+is a Python port of parts of [OpenJK](https://github.com/JACoders/OpenJK), which is
+licensed under the GNU GPL version 2. This project is therefore also released under the
+**GNU General Public License v2.0** (see [LICENSE](LICENSE)).
+
+Not affiliated with Raven Software, Activision, Lucasfilm or Disney. Star Wars and Jedi
+Academy are trademarks of their respective owners.

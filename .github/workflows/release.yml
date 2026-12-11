@@ -1,0 +1,77 @@
+# Builds the Windows .exe files and Linux binaries from this source.
+# Push a tag like v1.0.0 to publish them as a GitHub Release; "Run workflow" on the
+# Actions tab builds them as downloadable artifacts without making a release.
+name: Build release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+          - os: ubuntu-22.04 # older glibc, so the binaries run on more distros
+            platform: linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Tk (Linux)
+        if: matrix.platform == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y tk-dev python3-tk
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Build
+        shell: bash
+        run: |
+          python -m PyInstaller --noconfirm --onefile --windowed --name JKA-Server-Browser jka_server_browser.py
+          python -m PyInstaller --noconfirm --onefile --windowed --name JKA-Chat jka_chat.py
+          mkdir out
+
+      - name: Package (Windows)
+        if: matrix.platform == 'windows'
+        shell: bash
+        run: cp dist/JKA-Server-Browser.exe dist/JKA-Chat.exe out/
+
+      - name: Package (Linux)
+        if: matrix.platform == 'linux'
+        run: |
+          chmod +x dist/JKA-Server-Browser dist/JKA-Chat
+          tar czf out/jka-tools-linux-x86_64.tar.gz -C dist JKA-Server-Browser JKA-Chat
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: out/*
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+
+      - name: Checksums
+        run: cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
+          generate_release_notes: true
