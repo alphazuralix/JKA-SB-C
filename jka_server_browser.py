@@ -23,9 +23,9 @@ APP_NAME = "JKA Server Browser"
 DEFAULT_PORT = 29070
 REFRESH_INTERVAL_MS = 10000
 
-# The JOF server is always seeded into a fresh server list.
+# The preset list a new user starts with (until they add or remove a server).
 DEFAULT_SERVERS = [
-    {"name": "JOF", "host": "135.125.145.49", "port": 29070},
+    {"name": "New Sith Empire", "host": "57.129.4.132", "port": 30070},
 ]
 
 CONFIG_DIR = os.path.join(
@@ -205,7 +205,7 @@ class AddServerDialog(tk.Toplevel):
     except ValueError:
       messagebox.showerror(
           "Invalid address",
-          "Enter an address like 135.125.145.49:29070",
+          "Enter an address like 1.2.3.4:29070",
           parent=self,
       )
       return

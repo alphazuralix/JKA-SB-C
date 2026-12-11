@@ -865,7 +865,7 @@ PLAYER_REFRESH_MS = 10000
 RECONNECT_DELAY_MS = 15000
 MAX_CHAT_LINES = 3000
 
-DEFAULT_SERVERS = [{"name": "JOF", "host": "135.125.145.49", "port": 29070}]
+DEFAULT_SERVERS = [{"name": "New Sith Empire", "host": "57.129.4.132", "port": 30070}]
 
 DARK_BG = "#1E1E1E"
 Q3_COLORS = {
