@@ -418,10 +418,47 @@ def translate_refs(text: str) -> str:
 
 
 # ----------------------------------------------------------------------------
+# Entity baselines (only skipped, to reach our client number in the gamestate)
+# ----------------------------------------------------------------------------
+GENTITYNUM_BITS = 10
+FLOAT_INT_BITS = 13
+# Bit sizes of entityStateFields[] in msg.cpp, in order (0 = float).
+ENTITY_FIELD_BITS = (
+    32, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 8, 8, 16, 16, 32, 32, 32, 8, 10, 8,
+    0, 0, 24, 2, 10, 8, 8, 0, 10, 0, 32, 8, 8, 10, 8, 10, 10, 8, 8, 8, 0, 0, -16,
+    32, 0, 0, 1, 0, 10, 0, 8, 8, 0, 1, 16, 10, 0, 32, 1, 10, 32, 32, 1, 0, 6, 10,
+    1, 2, 9, 10, 16, 32, 10, 16, 8, 8, 8, 1, 0, 16, 0, 16, 8, 6, 8, 32, 9, 8, 16,
+    10, 16, 32, 10, 1, 1, 6, 10, 6, 9, 8, 8, 8, 32, 6, 6, 6, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+)
+
+
+def _skip_delta_entity(r: "BitReader"):
+  """Reads past one MSG_ReadDeltaEntity record."""
+  if r.read_bits(1):  # removed
+    return
+  if not r.read_bits(1):  # no delta
+    return
+  count = r.read_byte()
+  if count > len(ENTITY_FIELD_BITS):
+    raise MsgOverflow()
+  for bits in ENTITY_FIELD_BITS[:count]:
+    if not r.read_bits(1):  # unchanged
+      continue
+    if bits == 0:  # float: zero, small integer or full 32 bits
+      if r.read_bits(1):
+        r.read_bits(32 if r.read_bits(1) else FLOAT_INT_BITS)
+    elif r.read_bits(1):  # non-zero integer
+      r.read_bits(abs(bits))
+
+
+# ----------------------------------------------------------------------------
 # The client
 # ----------------------------------------------------------------------------
 PROTOCOL = 26
 MAX_RELIABLE = 128
+MAX_CLIENTS = 32
+CS_PLAYERS = 1131  # configstring of client 0: "n\\name\\t\\team..."
 FRAGMENT_BIT = 1 << 31
 FRAGMENT_SIZE = 1300
 
@@ -460,6 +497,23 @@ class JKAClient(threading.Thread):
       # JA+ takes only the first word of a quoted say, so send it bare.
       self.command(f"{'say_team' if team else 'say'} {text[:149]}")
 
+  def tell(self, client_id: int, text: str):
+    """Whispers to one player by client number."""
+    text = text.replace('"', "'").replace("\n", " ").replace("\r", " ").strip()
+    if text:
+      self.command(f"tell {int(client_id)} {text[:149]}")
+
+  def players(self) -> dict[int, dict]:
+    """Players on the server by client number: {"name", "team"} (from configstrings)."""
+    out = {}
+    for idx, value in list(self.configstrings.items()):
+      cid = idx - CS_PLAYERS
+      if 0 <= cid < MAX_CLIENTS and value:
+        name = info_value(value, "n")
+        if name:
+          out[cid] = {"name": name, "team": info_value(value, "t")}
+    return out
+
   def command(self, cmd: str):
     with self._lock:
       self._pending_cmds.append(cmd)
@@ -496,6 +550,7 @@ class JKAClient(threading.Thread):
     self.fake_time = 0
     self.big_cs: dict[int, str] = {}
     self.configstrings: dict[int, str] = {}
+    self.client_num: int | None = None
 
   def run(self):
     self._reset_state()
@@ -775,8 +830,18 @@ class JKAClient(threading.Thread):
         if cmd == SVC_CONFIGSTRING:
           idx = r.read_short()
           self.configstrings[idx] = r.read_string(8192).decode("latin-1", "replace")
+        elif cmd == SVC_BASELINE:
+          r.read_bits(GENTITYNUM_BITS)
+          _skip_delta_entity(r)
+        elif cmd == SVC_EOF:
+          client_num = r.read_long()
+          if 0 <= client_num < MAX_CLIENTS:
+            self.client_num = client_num
+          break
         else:
-          break  # svc_baseline or svc_EOF
+          break
+    except MsgOverflow:
+      pass  # without our own client number we still work, just can't mark "you"
     finally:
       self._apply_systeminfo()
       self.have_gamestate = True
@@ -784,6 +849,7 @@ class JKAClient(threading.Thread):
       mapname = info_value(self.configstrings.get(0, ""), "mapname")
       if mapname:
         self._emit("map", mapname)
+      self._emit("players")
 
   def _apply_systeminfo(self):
     sysinfo = self.configstrings.get(1, "")
@@ -805,7 +871,8 @@ class JKAClient(threading.Thread):
     cmd = args[0]
     arg1 = args[1] if len(args) > 1 else ""
     if cmd in ("chat", "tchat"):
-      self._emit(cmd, translate_refs(arg1.replace("\x19", "")))
+      kind, msg = parse_chat(arg1, team=(cmd == "tchat"))
+      self._emit(kind, msg)
     elif cmd == "print":
       text = translate_refs(arg1.rstrip("\n"))
       if text.strip():
@@ -836,6 +903,33 @@ class JKAClient(threading.Thread):
       mapname = info_value(value, "mapname")
       if mapname:
         self._emit("map", mapname)
+    elif CS_PLAYERS <= idx < CS_PLAYERS + MAX_CLIENTS:
+      self._emit("players")
+
+
+def parse_chat(raw: str, team: bool = False) -> tuple[str, dict]:
+  """Splits a chat/tchat server command into sender and message.
+
+  JKA formats them (\\x19 = an invisible marker byte) as
+    public:  Name^7\\x19: ^2message
+    team:    \\x19(Name^7\\x19)\\x19: ^5message
+    whisper: \\x19[Name^7\\x19]\\x19: ^6message
+  Returns ("whisper" | "chat" | "tchat", {"name": raw name or None, "text": ...}).
+  """
+  def clean_name(name):
+    return name[:-2] if name.endswith("^7") else name
+
+  if raw.startswith("\x19[") and "\x19]\x19: " in raw:
+    name, _, text = raw[2:].partition("\x19]\x19: ")
+    return "whisper", {"name": clean_name(name), "text": text}
+  if raw.startswith("\x19(") and "\x19)\x19: " in raw:
+    name, _, text = raw[2:].partition("\x19)\x19: ")
+    return "tchat", {"name": clean_name(name), "text": text}
+  if "\x19: " in raw:
+    name, _, text = raw.partition("\x19: ")
+    return ("tchat" if team else "chat"), {"name": clean_name(name), "text": text}
+  return ("tchat" if team else "chat"), {
+      "name": None, "text": translate_refs(raw.replace("\x19", ""))}
 
 
 # ============================================================================
@@ -945,6 +1039,23 @@ def save_json(path, data):
     pass
 
 
+class WhisperTab:
+  """One private conversation, shown as a tab next to the player list."""
+
+  def __init__(self, key: str, name: str, client_id: int | None):
+    self.key = key            # plain lower-case name, identifies the person
+    self.name = name          # name with color codes, as the server sends it
+    self.client_id = client_id
+    self.unread = 0
+    self.frame: ttk.Frame | None = None
+    self.text: tk.Text | None = None
+    self.lbl_header: ttk.Label | None = None
+
+
+def plain_name(name: str) -> str:
+  return strip_colors(name).strip()
+
+
 class ChatApp:
 
   def __init__(self, root, server: str | None = None, autoconnect: bool = False,
@@ -956,8 +1067,8 @@ class ChatApp:
     """
     self.root = root
     root.title(f"{APP_NAME} — {server}" if server else APP_NAME)
-    root.geometry("980x620")
-    root.minsize(700, 420)
+    root.geometry("1120x660")
+    root.minsize(820, 460)
 
     self.settings = load_json(CHAT_FILE, {})
     self.client: JKAClient | None = None
@@ -970,12 +1081,16 @@ class ChatApp:
     self.on_closed = on_closed
     self.history: list[str] = []
     self.history_pos = 0
+    self.status_info: dict = {}
+    self.status_players: list[tuple[int, int, str]] = []
+    self.whispers: dict[str, WhisperTab] = {}
 
     self._build_ui()
     self._load_servers()
     if server:
       self.var_server.set(server)
     root.protocol("WM_DELETE_WINDOW", self._on_close)
+    root.bind("<F5>", lambda _e: self.refresh())
     self.pump_job = root.after(100, self._pump_events)
     if autoconnect:
       root.after(150, self.connect)
@@ -998,10 +1113,11 @@ class ChatApp:
 
     self.btn_connect = ttk.Button(top, text="Connect", command=self.toggle_connect)
     self.btn_connect.pack(side="left")
+    ttk.Button(top, text="Refresh", command=self.refresh).pack(side="left", padx=6)
 
     self.var_reconnect = tk.BooleanVar(value=self.settings.get("reconnect", True))
     ttk.Checkbutton(top, text="Auto-reconnect", variable=self.var_reconnect).pack(
-        side="left", padx=(12, 0)
+        side="left", padx=(6, 0)
     )
     self.var_server_msgs = tk.BooleanVar(value=self.settings.get("server_msgs", True))
     ttk.Checkbutton(
@@ -1023,25 +1139,43 @@ class ChatApp:
     paned = ttk.PanedWindow(self.root, orient="horizontal")
     paned.pack(fill="both", expand=True, padx=10, pady=6)
 
+    # Left: public chat
     self.txt_chat = self._dark_text(paned, wrap="word")
-    paned.add(self.txt_chat.master, weight=4)
-    self.txt_chat.tag_configure("time", foreground="#777777")
-    self.txt_chat.tag_configure("sys", foreground="#9AA5B1",
-                                font=(MONO_FONT, 10, "italic"))
-    self.txt_chat.tag_configure("team", foreground="#55CCFF")
+    paned.add(self.txt_chat.master, weight=3)
 
-    right = ttk.Frame(paned)
-    paned.add(right, weight=1)
-    self.lbl_players = ttk.Label(right, text="Players", font=(UI_FONT, 9, "bold"))
+    # Right: Players tab + one tab per whisper conversation
+    self.nb_right = ttk.Notebook(paned)
+    paned.add(self.nb_right, weight=2)
+    self.nb_right.bind("<<NotebookTabChanged>>", lambda _e: self._on_tab_changed())
+
+    players_tab = ttk.Frame(self.nb_right, padding=(0, 4, 0, 0))
+    self.nb_right.add(players_tab, text="Players")
+    self.lbl_players = ttk.Label(players_tab, text="Players",
+                                 font=(UI_FONT, 9, "bold"))
     self.lbl_players.pack(anchor="w")
-    self.txt_players = self._dark_text(right, wrap="none")
+    self.txt_players = self._dark_text(players_tab, wrap="none")
     self.txt_players.master.pack(fill="both", expand=True)
-    self.txt_players.tag_configure("dim", foreground="#888888")
+
+    id_row = ttk.Frame(players_tab, padding=(0, 6, 0, 0))
+    id_row.pack(fill="x")
+    ttk.Label(id_row, text="Whisper client ID:").pack(side="left")
+    self.var_whisper_id = tk.StringVar()
+    ent_id = ttk.Entry(id_row, textvariable=self.var_whisper_id, width=5)
+    ent_id.pack(side="left", padx=4)
+    ent_id.bind("<Return>", lambda _e: self.whisper_by_id())
+    ttk.Button(id_row, text="Open", command=self.whisper_by_id).pack(side="left")
+    ttk.Label(id_row, text="Click a name to whisper or mention",
+              foreground="gray").pack(side="right")
 
     bottom = ttk.Frame(self.root, padding=(10, 0, 10, 10))
     bottom.pack(fill="x")
     self.var_team = tk.BooleanVar(value=False)
-    ttk.Checkbutton(bottom, text="Team", variable=self.var_team).pack(side="left")
+    self.chk_team = ttk.Checkbutton(bottom, text="Team", variable=self.var_team,
+                                    command=self._update_target)
+    self.chk_team.pack(side="left")
+    self.lbl_target = tk.Label(bottom, text="To: everyone", width=24, anchor="w",
+                               font=(UI_FONT, 9, "bold"), fg="#2E7D32")
+    self.lbl_target.pack(side="left", padx=(8, 0))
     self.var_msg = tk.StringVar()
     self.ent_msg = ttk.Entry(bottom, textvariable=self.var_msg)
     self.ent_msg.pack(side="left", fill="x", expand=True, padx=8)
@@ -1053,6 +1187,9 @@ class ChatApp:
     self.lbl_count = ttk.Label(bottom, text="0/149", foreground="gray", width=7)
     self.lbl_count.pack(side="left", padx=(8, 0))
     self.var_msg.trace_add("write", lambda *_: self._update_count())
+
+    self.name_menu = tk.Menu(self.root, tearoff=0)
+    self._menu_name = ""
 
   def _dark_text(self, parent, wrap) -> tk.Text:
     frame = tk.Frame(parent, bg=DARK_BG, bd=1, relief="sunken")
@@ -1067,8 +1204,19 @@ class ChatApp:
     scroll.pack(side="right", fill="y")
     for code, color in Q3_COLORS.items():
       text.tag_configure(f"c_{code}", foreground=color)
+    text.tag_configure("time", foreground="#777777")
+    text.tag_configure("dim", foreground="#888888")
+    text.tag_configure("sys", foreground="#9AA5B1", font=(MONO_FONT, 10, "italic"))
+    text.tag_configure("team", foreground="#55CCFF")
+    text.tag_configure("me", foreground="#7CFC7C")
+    # Clickable player names: whisper / mention
+    text.tag_configure("clickname")
+    text.tag_bind("clickname", "<Enter>", lambda _e: text.config(cursor="hand2"))
+    text.tag_bind("clickname", "<Leave>", lambda _e: text.config(cursor="arrow"))
+    text.tag_bind("clickname", "<Button-1>",
+                  lambda e, t=text: self._on_name_click(t, e))
     # allow selecting and copying text even though it is read-only
-    text.bind("<1>", lambda _e: text.focus_set())
+    text.bind("<1>", lambda _e: text.focus_set(), add="+")
     return text
 
   def _load_servers(self):
@@ -1097,25 +1245,46 @@ class ChatApp:
     self.ent_msg.icursor("end")
     return "break"
 
-  # ---------- chat log ----------
-  def _append(self, raw: str, prefix: str = "", style: str | None = None):
-    at_bottom = self.txt_chat.yview()[1] >= 0.999
-    self.txt_chat.config(state="normal")
-    self.txt_chat.insert("end", datetime.now().strftime("[%H:%M] "), "time")
-    if prefix:
-      self.txt_chat.insert("end", prefix, "team")
-    if style == "sys":
-      self.txt_chat.insert("end", strip_colors(raw), "sys")
-    else:
-      for seg, code in parse_q3_segments(raw):
-        self.txt_chat.insert("end", seg, f"c_{code}")
-    self.txt_chat.insert("end", "\n")
-    lines = int(self.txt_chat.index("end-1c").split(".")[0])
+  # ---------- writing to logs ----------
+  def _write(self, widget: tk.Text, parts: list[tuple[str, str | tuple]]):
+    """Appends one line: parts are (text, tag-or-tags); a timestamp goes first."""
+    at_bottom = widget.yview()[1] >= 0.999
+    widget.config(state="normal")
+    widget.insert("end", datetime.now().strftime("[%H:%M] "), "time")
+    for text, tags in parts:
+      widget.insert("end", text, tags)
+    widget.insert("end", "\n")
+    lines = int(widget.index("end-1c").split(".")[0])
     if lines > MAX_CHAT_LINES:
-      self.txt_chat.delete("1.0", f"{lines - MAX_CHAT_LINES}.0")
-    self.txt_chat.config(state="disabled")
+      widget.delete("1.0", f"{lines - MAX_CHAT_LINES}.0")
+    widget.config(state="disabled")
     if at_bottom:
-      self.txt_chat.see("end")
+      widget.see("end")
+
+  @staticmethod
+  def _colored(raw: str, extra: tuple = ()) -> list:
+    return [(seg, (f"c_{code}",) + extra) for seg, code in parse_q3_segments(raw)]
+
+  def _append(self, raw: str, prefix: str = "", style: str | None = None,
+              widget: tk.Text | None = None):
+    widget = widget or self.txt_chat
+    parts = [(prefix, "team")] if prefix else []
+    if style == "sys":
+      parts.append((strip_colors(raw), "sys"))
+    else:
+      parts += self._colored(raw)
+    self._write(widget, parts)
+
+  def _append_chat(self, name: str | None, text: str, prefix: str = "",
+                   widget: tk.Text | None = None):
+    """A chat line whose sender name can be clicked."""
+    widget = widget or self.txt_chat
+    parts = [(prefix, "team")] if prefix else []
+    if name:
+      parts += self._colored(name, ("clickname",))
+      parts.append((": ", "c_7"))
+    parts += self._colored(text)
+    self._write(widget, parts)
 
   def _set_status(self, text, color="#AAAAAA"):
     self.lbl_status.config(text=text, fg=color)
@@ -1147,13 +1316,38 @@ class ChatApp:
     self.client.start()
     self.btn_connect.config(text="Disconnect")
     self._append(f"Connecting to {host}:{port} as {name}...", style="sys")
-    self._refresh_players()
+    self._schedule_status_refresh(now=True)
+
+  def refresh(self):
+    """Reloads the server list and re-queries the connected server now."""
+    self._load_servers()
+    if self.client:
+      self._schedule_status_refresh(now=True)
+      self._set_status("Refreshing...", "#AAAAAA")
+      self.root.after(1500, self._restore_status)
+    else:
+      self._set_status("Server list reloaded (not connected)")
+
+  def _restore_status(self):
+    if self.client and self.client.entered:
+      host, port = self.target
+      self._set_status(f"Connected to {host}:{port} (spectating)", "#55FF55")
 
   def send(self):
     text = self.var_msg.get().strip()
     if not text or not self.client:
       return
-    self.client.say(text, team=self.var_team.get())
+    tab = self._current_whisper()
+    if tab:
+      cid = self._resolve_id(tab)
+      if cid is None:
+        self._append(f"{plain_name(tab.name)} is not on the server right now.",
+                     style="sys", widget=tab.text)
+        return
+      self.client.tell(cid, text)
+      self._write(tab.text, [("You", "me"), (": ", "c_7")] + self._colored(text))
+    else:
+      self.client.say(text, team=self.var_team.get())
     self.history.append(text)
     self.history = self.history[-50:]
     self.history_pos = len(self.history)
@@ -1162,37 +1356,41 @@ class ChatApp:
   def _pump_events(self):
     try:
       while True:
-        kind, text = self.events.get_nowait()
-        self._handle_event(kind, text)
+        kind, payload = self.events.get_nowait()
+        self._handle_event(kind, payload)
     except queue.Empty:
       pass
     if not self.closed:
       self.pump_job = self.root.after(100, self._pump_events)
 
-  def _handle_event(self, kind, text):
-    if kind == "_players":
-      self._show_players(text)
+  def _handle_event(self, kind, payload):
+    if kind == "_status":
+      self._on_status(payload)
     elif kind == "status":
-      self._set_status(text)
+      self._set_status(payload)
     elif kind == "connected":
-      host, port = self.target
-      self._set_status(f"Connected to {host}:{port} (spectating)", "#55FF55")
+      self._restore_status()
       self._append("Connected. You are spectating; chat away.", style="sys")
       self.btn_send.config(state="normal")
       self.ent_msg.focus_set()
+      self._render_players()
     elif kind == "map":
-      self.lbl_map.config(text=f"Map: {text}")
+      self.lbl_map.config(text=f"Map: {payload}")
+    elif kind == "players":
+      self._render_players()
     elif kind == "chat":
-      self._append(text)
+      self._append_chat(payload["name"], payload["text"])
     elif kind == "tchat":
-      self._append(text, prefix="(team) ")
+      self._append_chat(payload["name"], payload["text"], prefix="(team) ")
+    elif kind == "whisper":
+      self._on_whisper(payload["name"], payload["text"])
     elif kind in ("print", "center"):
-      if self.var_server_msgs.get() and not self._is_noise(text):
-        self._append(text, prefix="* " if kind == "center" else "")
+      if self.var_server_msgs.get() and not self._is_noise(payload):
+        self._append(payload, prefix="* " if kind == "center" else "")
     elif kind == "error":
-      self._append(text, style="sys")
+      self._append(payload, style="sys")
     elif kind == "disconnected":
-      self._on_disconnected(text)
+      self._on_disconnected(payload)
 
   @staticmethod
   def _is_noise(text: str) -> bool:
@@ -1217,8 +1415,12 @@ class ChatApp:
       self._append(f"Reconnecting in {RECONNECT_DELAY_MS // 1000}s...", style="sys")
       self.reconnect_job = self.root.after(RECONNECT_DELAY_MS, self.connect)
 
-  # ---------- players panel ----------
-  def _refresh_players(self):
+  # ---------- players ----------
+  def _schedule_status_refresh(self, now=False):
+    """Queries scores/pings (getstatus); the IDs come from the game connection."""
+    if self.players_job:
+      self.root.after_cancel(self.players_job)
+      self.players_job = None
     if not self.client:
       return
     host, port = self.target
@@ -1228,27 +1430,245 @@ class ChatApp:
         result = query_status(host, port)
       except Exception:  # noqa: BLE001
         result = None
-      self.events.put(("_players", result))
+      self.events.put(("_status", result))
 
-    threading.Thread(target=work, daemon=True).start()
-    self.players_job = self.root.after(PLAYER_REFRESH_MS, self._refresh_players)
+    if now:
+      threading.Thread(target=work, daemon=True).start()
+    self.players_job = self.root.after(
+        PLAYER_REFRESH_MS,
+        lambda: (threading.Thread(target=work, daemon=True).start(),
+                 self._schedule_status_refresh()))
 
-  def _show_players(self, result):
+  def _on_status(self, result):
+    if result:
+      self.status_info = result["info"]
+      self.status_players = result["players"]
+      mapname = result["info"].get("mapname")
+      if mapname:
+        self.lbl_map.config(text=f"Map: {mapname}")
+    self._render_players()
+
+  def _my_id(self) -> int | None:
+    return self.client.client_num if self.client else None
+
+  def _render_players(self):
     t = self.txt_players
     t.config(state="normal")
     t.delete("1.0", "end")
-    if not result:
-      t.insert("end", "Player list unavailable", "dim")
-    else:
-      players = result["players"]
-      maxc = result["info"].get("sv_maxclients", "?")
+    stats = {}
+    for score, ping, name in self.status_players:
+      stats.setdefault(name, (score, ping))
+      stats.setdefault(plain_name(name).lower(), (score, ping))
+    players = self.client.players() if self.client else {}
+    maxc = self.status_info.get("sv_maxclients", "?")
+    if players:
       self.lbl_players.config(text=f"Players {len(players)}/{maxc}")
-      for score, ping, name in players:
+      t.insert("end", f"{'ID':>2}  {'NAME':<22} {'SCORE':>5} {'PING':>6}\n", "dim")
+      me = self._my_id()
+      for cid in sorted(players):
+        name = players[cid]["name"]
+        t.insert("end", f"{cid:>2}  ", "dim")
+        for seg, code in parse_q3_segments(name):
+          t.insert("end", seg, (f"c_{code}", "clickname"))
+        pad = max(1, 22 - len(plain_name(name)))
+        extra = ""
+        if cid == me:
+          extra = " (you)"
+        elif players[cid]["team"] == "3":
+          extra = " (spec)"
+        score, ping = self._stats_for(name, stats)
+        ping_txt = "BOT" if ping == 0 else (f"{ping}ms" if ping != "" else "")
+        t.insert("end", extra, "dim")
+        t.insert("end", " " * max(1, pad - len(extra)) +
+                 f"{score!s:>5} {ping_txt:>6}\n", "dim")
+    elif self.status_players:
+      self.lbl_players.config(text=f"Players {len(self.status_players)}/{maxc}")
+      for score, ping, name in self.status_players:
         t.insert("end", f"{score:>4} ", "dim")
         for seg, code in parse_q3_segments(name):
-          t.insert("end", seg, f"c_{code}")
+          t.insert("end", seg, (f"c_{code}", "clickname"))
         t.insert("end", "  BOT\n" if ping == 0 else f"  {ping}ms\n", "dim")
+    else:
+      t.insert("end", "Connect to see the players", "dim")
     t.config(state="disabled")
+
+  def _stats_for(self, name: str, stats: dict) -> tuple:
+    """Score and ping from getstatus. Its names are cut to 31 characters."""
+    found = stats.get(name) or stats.get(plain_name(name).lower())
+    if found:
+      return found
+    for score, ping, short in self.status_players:
+      if len(short) >= 10 and name.startswith(short):
+        return score, ping
+    return "", ""
+
+  def _find_id(self, name: str) -> int | None:
+    """Client ID for a name (exact first, then ignoring colors and case)."""
+    if not self.client:
+      return None
+    players = self.client.players()
+    for cid, p in players.items():
+      if p["name"] == name:
+        return cid
+    key = plain_name(name).lower()
+    for cid, p in players.items():
+      if plain_name(p["name"]).lower() == key:
+        return cid
+    return None
+
+  # ---------- clickable names ----------
+  def _on_name_click(self, widget: tk.Text, event):
+    index = widget.index(f"@{event.x},{event.y}")
+    rng = widget.tag_prevrange("clickname", f"{index}+1c")
+    if not rng:
+      return
+    name = widget.get(*rng).strip()
+    if not name:
+      return
+    cid = self._find_id(name)
+    self.name_menu.delete(0, "end")
+    label = f"{name}  (ID {cid})" if cid is not None else name
+    self.name_menu.add_command(label=label, state="disabled")
+    self.name_menu.add_separator()
+    self.name_menu.add_command(label="Whisper", command=lambda: self.open_whisper(name))
+    self.name_menu.add_command(label="Mention", command=lambda: self.mention(name))
+    self.name_menu.tk_popup(event.x_root, event.y_root)
+
+  def mention(self, name: str):
+    """Starts a public message with @name."""
+    self.nb_right.select(0)  # mentions go to public chat
+    self._on_tab_changed()
+    prefix = f"@{plain_name(name)} "
+    current = self.var_msg.get()
+    if not current.startswith(prefix):
+      self.var_msg.set(prefix + current)
+    self.ent_msg.focus_set()
+    self.ent_msg.icursor("end")
+
+  # ---------- whispers ----------
+  def whisper_by_id(self):
+    raw = self.var_whisper_id.get().strip()
+    if not raw.isdigit():
+      self._set_status("Type a client ID (the number in the ID column)", "#FF5555")
+      return
+    cid = int(raw)
+    players = self.client.players() if self.client else {}
+    if cid not in players:
+      self._set_status(f"No player with ID {cid}", "#FF5555")
+      return
+    self.var_whisper_id.set("")
+    self.open_whisper(players[cid]["name"], cid)
+
+  def open_whisper(self, name: str, cid: int | None = None) -> WhisperTab:
+    tab = self._whisper_tab(name, cid)
+    self.nb_right.select(tab.frame)
+    self._on_tab_changed()
+    self.ent_msg.focus_set()
+    return tab
+
+  def _whisper_tab(self, name: str, cid: int | None = None) -> WhisperTab:
+    """Finds or creates the tab for a person."""
+    key = plain_name(name).lower()
+    tab = self.whispers.get(key)
+    if cid is None:
+      cid = self._find_id(name)
+    if tab:
+      if cid is not None:
+        tab.client_id = cid
+      if "^" in name:  # keep the colored version once we know it
+        tab.name = name
+      self._update_whisper_header(tab)
+      return tab
+    tab = WhisperTab(key, name, cid)
+    tab.frame = ttk.Frame(self.nb_right, padding=(0, 4, 0, 0))
+    header = ttk.Frame(tab.frame)
+    header.pack(fill="x")
+    tab.lbl_header = ttk.Label(header, font=(UI_FONT, 9, "bold"))
+    tab.lbl_header.pack(side="left")
+    ttk.Button(header, text="Close",
+               command=lambda: self.close_whisper(key)).pack(side="right")
+    tab.text = self._dark_text(tab.frame, wrap="word")
+    tab.text.master.pack(fill="both", expand=True, pady=(4, 0))
+    self.whispers[key] = tab
+    self.nb_right.add(tab.frame, text=self._tab_title(tab))
+    self._update_whisper_header(tab)
+    return tab
+
+  def _update_whisper_header(self, tab: WhisperTab):
+    who = plain_name(tab.name)
+    where = f"ID {tab.client_id}" if tab.client_id is not None else "not on server"
+    tab.lbl_header.config(text=f"Whisper with {who}  ·  {where}")
+
+  @staticmethod
+  def _tab_title(tab: WhisperTab) -> str:
+    title = plain_name(tab.name)[:16] or "?"
+    return f"● {title} ({tab.unread})" if tab.unread else title
+
+  def close_whisper(self, key: str):
+    tab = self.whispers.pop(key, None)
+    if tab:
+      self.nb_right.forget(tab.frame)
+      tab.frame.destroy()
+      self._update_target()
+
+  def _current_whisper(self) -> WhisperTab | None:
+    try:
+      selected = self.nb_right.select()
+    except tk.TclError:
+      return None
+    for tab in self.whispers.values():
+      if str(tab.frame) == selected:
+        return tab
+    return None
+
+  def _resolve_id(self, tab: WhisperTab) -> int | None:
+    """Re-checks the ID before sending: IDs get reused when people leave."""
+    players = self.client.players() if self.client else {}
+    if tab.client_id in players and plain_name(
+        players[tab.client_id]["name"]).lower() == tab.key:
+      return tab.client_id
+    tab.client_id = self._find_id(tab.name)
+    self._update_whisper_header(tab)
+    return tab.client_id
+
+  def _is_me(self, name: str) -> bool:
+    me = self._my_id()
+    players = self.client.players() if self.client else {}
+    if me is not None and me in players:
+      return players[me]["name"] == name
+    return plain_name(name).lower() == plain_name(self.var_name.get()).lower()
+
+  def _on_whisper(self, name: str, text: str):
+    if self._is_me(name):
+      return  # the server's copy of a whisper we sent; it is already shown
+    tab = self._whisper_tab(name)
+    self._append_chat(name, text, widget=tab.text)
+    if self._current_whisper() is not tab:
+      tab.unread += 1
+      self.nb_right.tab(tab.frame, text=self._tab_title(tab))
+      self._append(f"Whisper from {plain_name(name)} (see its tab on the right)",
+                   style="sys")
+      self.root.bell()
+
+  def _on_tab_changed(self):
+    tab = self._current_whisper()
+    if tab and tab.unread:
+      tab.unread = 0
+      self.nb_right.tab(tab.frame, text=self._tab_title(tab))
+    self._update_target()
+
+  def _update_target(self):
+    tab = self._current_whisper()
+    if tab:
+      self.chk_team.config(state="disabled")
+      self.lbl_target.config(text=f"To: {plain_name(tab.name)[:14]} (whisper)",
+                             fg="#AD1457")
+    else:
+      self.chk_team.config(state="normal")
+      if self.var_team.get():
+        self.lbl_target.config(text="To: your team", fg="#1565C0")
+      else:
+        self.lbl_target.config(text="To: everyone", fg="#2E7D32")
 
   # ---------- misc ----------
   def _save_settings(self):

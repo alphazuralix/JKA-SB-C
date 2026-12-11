@@ -64,7 +64,15 @@ Linux binaries that need no Python are on the Releases page too
 - Joins the server as a **spectator** under the name you choose
 - Shows everyone's chat (with in-game colors), team chat, and server messages
 - Send to everyone or to your team, with message history (up/down arrows)
-- Live player list, auto-reconnect if the connection drops
+- **Whispers:** each conversation gets its own tab next to the player list; while a
+  whisper tab is open, what you type goes to that person. Incoming whispers open a tab
+  with an unread marker.
+- **Player list with client IDs** (plus score, ping, spectators and "you"); start a
+  whisper by typing a client ID
+- **Click any name** in chat or the player list to *Whisper* them or *Mention* them
+  (starts your message with `@name`)
+- **Refresh** button (or F5) re-queries the server and reloads the server list;
+  auto-reconnect if the connection drops
 
 ## What it does on your computer and network
 
