@@ -64,28 +64,14 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build APK in Kivy's official buildozer image
-        shell: bash
         run: |
-          set -o pipefail
           cp jka_chat.py android/
           chmod -R a+rwX android   # the image runs as its own user
           IMAGE=ghcr.io/kivy/buildozer:latest
-          docker pull -q "$IMAGE" || { IMAGE=kivy/buildozer:latest; docker pull -q "$IMAGE"; }
-          docker run --rm --entrypoint buildozer "$IMAGE" --version 2>&1 | tee build.log
-          docker run --rm --entrypoint buildozer -v "$PWD/android":/home/user/hostcwd \
-            -w /home/user/hostcwd "$IMAGE" android debug 2>&1 | tee -a build.log
+          docker pull "$IMAGE" || { IMAGE=kivy/buildozer:latest; docker pull "$IMAGE"; }
+          docker run --rm -v "$PWD/android":/home/user/hostcwd "$IMAGE" android debug
           mkdir out
           cp android/bin/*.apk out/JKA-Chat-Android.apk
-
-      # Build logs need a GitHub sign-in to read; an annotation is public, so put
-      # the end of the log there when the build fails.
-      - name: Report build error
-        if: failure()
-        shell: bash
-        run: |
-          touch build.log
-          tail -n 60 build.log | sed -e 's/%/%25/g' -e 's/\r/%0D/g' | sed ':a;N;$!ba;s/\n/%0A/g' > tail.txt
-          echo "::error title=Android build log (last 60 lines)::$(cat tail.txt)"
 
       - uses: actions/upload-artifact@v4
         with:
