@@ -939,9 +939,13 @@ import json
 import os
 import queue
 import re
-import tkinter as tk
 from datetime import datetime
-from tkinter import ttk
+
+try:
+  import tkinter as tk
+  from tkinter import ttk
+except ImportError:  # e.g. Android: only the protocol and helpers are used there
+  tk = ttk = None
 
 # Windows fonts, with common Linux fallbacks.
 MONO_FONT = "Consolas" if sys.platform == "win32" else "DejaVu Sans Mono"

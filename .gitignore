@@ -3,3 +3,8 @@ __pycache__/
 build/
 dist/
 *.spec
+
+# Android build output (jka_chat.py is copied in at build time)
+android/.buildozer/
+android/bin/
+android/jka_chat.py

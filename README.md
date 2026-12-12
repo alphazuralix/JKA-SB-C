@@ -49,6 +49,20 @@ not code-signed.
 Linux binaries that need no Python are on the Releases page too
 (`jka-tools-linux-x86_64.tar.gz`).
 
+### Android
+
+Download `JKA-Chat-Android.apk` from the
+[Releases](https://github.com/alphazuralix/JKA-SB-C/releases) page on your phone and
+open it. Android asks once to allow installing apps from your browser or file manager.
+
+The phone app has the same server list, chat, whisper tabs, client IDs and clickable
+names as the PC version, and connects to the game server directly (no PC needed). Its
+code is in [`android/main.py`](android/main.py) and it uses the same network code
+(`jka_chat.py`). Android may pause the connection when the app is in the background for
+a long time; it reconnects when you come back to it.
+
+To try the phone layout on a PC: `pip install kivy`, then `python android/main.py`.
+
 ## Features
 
 **Server browser**
