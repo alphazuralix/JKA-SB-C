@@ -941,6 +941,11 @@ import queue
 import re
 from datetime import datetime
 
+try:  # update check for the PC apps (not shipped in the Android app)
+  import jka_update
+except ImportError:
+  jka_update = None
+
 try:
   import tkinter as tk
   from tkinter import ttk
@@ -1098,10 +1103,12 @@ class ChatApp:
     self.pump_job = root.after(100, self._pump_events)
     if autoconnect:
       root.after(150, self.connect)
+    if jka_update and isinstance(root, tk.Tk):  # standalone, not inside the browser
+      jka_update.attach_update_button(root, self.top_bar, "chat", self._on_close)
 
   # ---------- UI ----------
   def _build_ui(self):
-    top = ttk.Frame(self.root, padding=(10, 8, 10, 4))
+    top = self.top_bar = ttk.Frame(self.root, padding=(10, 8, 10, 4))
     top.pack(fill="x")
 
     ttk.Label(top, text="Server:").pack(side="left")

@@ -104,10 +104,21 @@ request to `api.github.com` and nothing else. You can also follow new releases w
 - **Refresh** button (or F5) re-queries the server and reloads the server list;
   auto-reconnect if the connection drops
 
+**Updates**
+- When a newer release is out, a blue **Update to vX** button appears in the toolbar
+  (browser, and the chat when opened on its own).
+- In the `.exe` / Linux programs, **Update now** downloads the new version from this
+  repository's release, checks it against the release's `SHA256SUMS.txt`, replaces the
+  program and restarts it. If anything doesn't match, nothing is changed.
+- Run from the Python scripts, it links to the release page instead: `git pull` updates
+  them. **Skip this version** hides the button until the next release.
+
 ## What it does on your computer and network
 
-- It only talks to the game servers you add, over UDP. There are no other connections:
-  no telemetry, no update checks, no accounts.
+- It talks to the game servers you add, over UDP. The only other connection is the
+  update check: when the app starts, one request to `api.github.com` for this
+  repository's latest release (and, if you choose **Update now**, the download from
+  GitHub). No telemetry, no accounts.
 - The browser sends the standard `getstatus` query, the same one in-game server lists
   use.
 - The chat connects like a normal game client and **shows up as a player** in spectator
@@ -115,7 +126,7 @@ request to `api.github.com` and nothing else. You can also follow new releases w
   spectators, and admins can tell it is not a real game client. Ask a server's admins
   if you are unsure.
 - Settings are stored in `%APPDATA%\JKATracker\` on Windows and
-  `~/.config/JKATracker/` on Linux (`servers.json`, `chat.json`).
+  `~/.config/JKATracker/` on Linux (`servers.json`, `chat.json`, `update.json`).
 
 ## Build the executables yourself
 
@@ -126,6 +137,10 @@ python -m PyInstaller --onefile --windowed --name JKA-Chat jka_chat.py
 ```
 
 The results are in `dist/`.
+
+To publish a new version: set the same number in `APP_VERSION` (`jka_update.py`) and
+`__version__` (`android/main.py`), push, and publish a release with the tag `vX.Y.Z`.
+The build stops if the tag and those two numbers don't match.
 
 ## Credits and license
 

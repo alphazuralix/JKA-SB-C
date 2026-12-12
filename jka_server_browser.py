@@ -15,6 +15,11 @@ from tkinter import filedialog, messagebox, ttk
 
 import jka_chat  # jka_chat.py next to this file: the in-game chat window
 
+try:
+  import jka_update  # jka_update.py: update check / self-update
+except ImportError:
+  jka_update = None
+
 # Windows fonts, with common Linux fallbacks.
 MONO_FONT = "Consolas" if sys.platform == "win32" else "DejaVu Sans Mono"
 UI_FONT = "Segoe UI" if sys.platform == "win32" else "DejaVu Sans"
@@ -234,6 +239,8 @@ class JKABrowserApp:
       self.tree.selection_set(self._key(self.servers[0]))
     self.root.protocol("WM_DELETE_WINDOW", self._on_close)
     self.refresh()
+    if jka_update:
+      jka_update.attach_update_button(root, self.toolbar, "browser", self._on_close)
 
   # ---------- helpers ----------
 
@@ -261,7 +268,7 @@ class JKABrowserApp:
 
   def _build_ui(self):
     # Toolbar
-    toolbar = ttk.Frame(self.root, padding=(10, 8, 10, 0))
+    toolbar = self.toolbar = ttk.Frame(self.root, padding=(10, 8, 10, 0))
     toolbar.pack(fill="x")
 
     ttk.Button(toolbar, text="Add Server", command=self.add_server).pack(

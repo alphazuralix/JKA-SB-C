@@ -32,14 +32,26 @@ jobs:
         if: matrix.platform == 'linux'
         run: sudo apt-get update && sudo apt-get install -y tk-dev python3-tk
 
+      # The apps compare their own version with the newest release; a tag that
+      # doesn't match would make them offer the same update forever.
+      - name: Check versions match the tag
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          if ! grep -q "^APP_VERSION = \"$v\"" jka_update.py || ! grep -q "^__version__ = \"$v\"" android/main.py; then
+            echo "::error::Set APP_VERSION in jka_update.py and __version__ in android/main.py to $v"
+            exit 1
+          fi
+
       - name: Install PyInstaller
         run: python -m pip install --upgrade pip pyinstaller
 
       - name: Build
         shell: bash
         run: |
-          python -m PyInstaller --noconfirm --onefile --windowed --name JKA-Server-Browser jka_server_browser.py
-          python -m PyInstaller --noconfirm --onefile --windowed --name JKA-Chat jka_chat.py
+          python -m PyInstaller --noconfirm --onefile --windowed --hidden-import jka_update --name JKA-Server-Browser jka_server_browser.py
+          python -m PyInstaller --noconfirm --onefile --windowed --hidden-import jka_update --name JKA-Chat jka_chat.py
           mkdir out
 
       - name: Package (Windows)
