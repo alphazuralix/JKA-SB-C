@@ -17,6 +17,11 @@ version.filename = %(source.dir)s/main.py
 requirements = python3,kivy,plyer
 
 orientation = portrait
+
+# python-for-android release v2026.05.09 (= master) installs pure-Python packages
+# without the Android platform tags it resolved them with, so pip rejects Android
+# wheels such as charset_normalizer's. The develop branch passes the tags.
+p4a.branch = develop
 fullscreen = 0
 
 android.permissions = INTERNET, ACCESS_NETWORK_STATE, VIBRATE
