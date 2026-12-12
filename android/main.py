@@ -12,8 +12,11 @@ __version__ = "1.3.0"  # read by buildozer for the APK version
 import json
 import os
 import queue
+import re
+import ssl
 import sys
 import threading
+import urllib.request
 from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -50,6 +53,11 @@ GAMETYPES_SHORT = {"0": "FFA", "1": "Holocron", "2": "Jedi Master", "3": "Duel",
 BG = (0.10, 0.10, 0.11, 1)
 BAR = (0.16, 0.16, 0.18, 1)
 GREEN, RED, GREY = "#55FF55", "#FF5555", "#AAAAAA"
+
+# Update check: the newest GitHub release, read once per start (no account needed).
+RELEASES_API = "https://api.github.com/repos/alphazuralix/JKA-SB-C/releases/latest"
+RELEASES_PAGE = "https://github.com/alphazuralix/JKA-SB-C/releases/latest"
+UPDATE_CHECK_DELAY_S = 3
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +175,54 @@ def small_button(text, on_press, width=dp(90), **kw):
   return b
 
 
+def version_tuple(text: str) -> tuple[int, ...]:
+  """'v1.10.2' -> (1, 10, 2); anything unparsable -> ()."""
+  m = re.match(r"v?(\d+(?:\.\d+)*)", (text or "").strip())
+  return tuple(int(x) for x in m.group(1).split(".")) if m else ()
+
+
+def fetch_latest_release(timeout: float = 10) -> dict | None:
+  """{'version', 'url'} of the newest release, or None on any error."""
+  try:
+    try:
+      import certifi
+      ctx = ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+      ctx = ssl.create_default_context()
+    req = urllib.request.Request(RELEASES_API, headers={
+        "Accept": "application/vnd.github+json", "User-Agent": "JKA-Chat-Android"})
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+      data = json.load(r)
+  except Exception:  # noqa: BLE001  (offline, rate limit, ...: just skip)
+    return None
+  tag = data.get("tag_name", "")
+  if not version_tuple(tag) or data.get("draft") or data.get("prerelease"):
+    return None
+  url = next((a.get("browser_download_url") for a in data.get("assets", [])
+              if a.get("name", "").lower().endswith(".apk")), None)
+  return {"version": tag.lstrip("v"), "url": url or data.get("html_url") or RELEASES_PAGE}
+
+
+def open_url(url: str):
+  """Open a link in the phone's browser (Android) or the default browser (PC)."""
+  if platform == "android":
+    try:
+      from jnius import autoclass, cast
+      Intent = autoclass("android.content.Intent")
+      Uri = autoclass("android.net.Uri")
+      activity = autoclass("org.kivy.android.PythonActivity").mActivity
+      intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+      cast("android.app.Activity", activity).startActivity(intent)
+      return
+    except Exception:  # noqa: BLE001
+      pass
+  try:
+    import webbrowser
+    webbrowser.open(url)
+  except Exception:  # noqa: BLE001
+    Clipboard.copy(url)
+
+
 def choice_popup(title: str, options: list[tuple[str, callable]]):
   """A popup with one button per option (plus Cancel)."""
   box = BoxLayout(orientation="vertical", spacing=dp(6), padding=dp(6))
@@ -216,6 +272,12 @@ class ServersScreen(Screen):
     self.btn_resume.bind(on_press=lambda *_: app.show_chat())
     root.add_widget(self.btn_resume)
 
+    self.btn_update = Button(text="", size_hint_y=None, height=0, opacity=0,
+                             disabled=True, markup=True,
+                             background_color=(0.2, 0.4, 0.75, 1))
+    self.btn_update.bind(on_press=lambda *_: app.update_menu())
+    root.add_widget(self.btn_update)
+
     self.list = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(4),
                           padding=(dp(6), dp(4)))
     self.list.bind(minimum_height=self.list.setter("height"))
@@ -231,6 +293,17 @@ class ServersScreen(Screen):
   def on_pre_enter(self, *_):
     self.update_resume()
     self.refresh()
+
+  def show_update(self, version: str | None):
+    """Show (or hide, with None) the blue 'update available' bar."""
+    if version:
+      self.btn_update.text = (f"[b]Update available: v{escape_markup(version)}[/b]"
+                              f" · you have v{__version__} · tap")
+      self.btn_update.height, self.btn_update.opacity = dp(46), 1
+      self.btn_update.disabled = False
+    else:
+      self.btn_update.height, self.btn_update.opacity = 0, 0
+      self.btn_update.disabled = True
 
   def update_resume(self):
     chat = self.app.chat
@@ -837,7 +910,40 @@ class JKAApp(App):
     self.sm.add_widget(self.servers_screen)
     self.sm.add_widget(self.chat)
     self.sm.current = "servers"
+    self.update = None
+    Clock.schedule_once(lambda *_: self.check_update(), UPDATE_CHECK_DELAY_S)
     return self.sm
+
+  # ----- update notice -----
+  def check_update(self):
+    def work():
+      latest = fetch_latest_release()
+      Clock.schedule_once(lambda *_: self._got_update(latest))
+    threading.Thread(target=work, daemon=True).start()
+
+  def _got_update(self, latest):
+    if not latest or version_tuple(latest["version"]) <= version_tuple(__version__):
+      return
+    self.update = latest
+    if self.settings.get("skip_update") != latest["version"]:
+      self.servers_screen.show_update(latest["version"])
+
+  def update_menu(self):
+    up = self.update
+    if not up:
+      return
+
+    def download():
+      open_url(up["url"])
+
+    def skip():
+      self.set_setting("skip_update", up["version"])
+      self.servers_screen.show_update(None)
+
+    choice_popup(f"JKA Chat v{up['version']} is out", [
+        ("Download update", download),
+        ("Skip this version", skip),
+    ])
 
   # ----- data -----
   def load_servers(self):

@@ -73,6 +73,12 @@ over the old one. Its certificate's SHA-256 fingerprint is:
 You can check it with `apksigner verify --print-certs JKA-Chat-Android.apk`. v1.2.0 was
 signed with a throwaway key: uninstall it once before installing v1.3.0 or later.
 
+From v1.3.0 the app checks this repository's latest release when it starts. If there is a
+newer version, a blue "Update available" bar appears on the server list: tap it to download
+the new APK, then open it to install (Android asks you to confirm). The check sends one
+request to `api.github.com` and nothing else. You can also follow new releases with
+[Obtainium](https://github.com/ImranR98/Obtainium) by adding this repository's URL.
+
 ## Features
 
 **Server browser**
