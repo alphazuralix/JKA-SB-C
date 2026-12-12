@@ -25,7 +25,7 @@ import tarfile
 import threading
 import urllib.request
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 REPO = "alphazuralix/JKA-SB-C"
 API_LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{REPO}/releases/latest"

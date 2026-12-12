@@ -7,7 +7,7 @@ repo on a PC, it is picked up from the parent folder.
 """
 from __future__ import annotations
 
-__version__ = "1.4.0"  # read by buildozer for the APK version
+__version__ = "1.5.0"  # read by buildozer for the APK version
 
 import json
 import os
@@ -24,7 +24,7 @@ if not os.path.exists(os.path.join(HERE, "jka_chat.py")):
   sys.path.insert(0, os.path.dirname(HERE))
 
 from jka_chat import (  # noqa: E402
-    DEFAULT_SERVERS, Q3_COLORS,
+    DEFAULT_SERVERS, Q3_COLORS, STOP_GRACE,
     parse_address, parse_q3_segments, query_status, strip_colors,
 )
 
@@ -40,6 +40,7 @@ from kivy.uix.popup import Popup  # noqa: E402
 from kivy.uix.screenmanager import NoTransition, Screen, ScreenManager  # noqa: E402
 from kivy.uix.scrollview import ScrollView  # noqa: E402
 from kivy.uix.switch import Switch  # noqa: E402
+from kivy.uix.widget import Widget  # noqa: E402
 from kivy.uix.textinput import TextInput  # noqa: E402
 from kivy.uix.togglebutton import ToggleButton  # noqa: E402
 from kivy.utils import escape_markup, platform  # noqa: E402
@@ -69,6 +70,12 @@ PACKAGE = "io.github.alphazuralix.jkachat"
 SERVICE_CLASS = PACKAGE + ".ServiceChat"  # buildozer.spec: services = Chat:...
 SERVICE_WAIT_S = 15
 SOUND_PICK_REQUEST = 4711
+MAX_SAY = 149              # the game's chat line limit
+APP_DEFAULTS = {           # app-only settings (the Hub's are in hub.DEFAULT_SETTINGS)
+    "msg_prefix": "",      # added before every message you send (e.g. a color code)
+    "msg_suffix": "",      # added after it
+    "affix_whispers": True,  # also add them to whispers
+}
 
 
 # ---------------------------------------------------------------------------
@@ -262,6 +269,28 @@ def use_adjust_resize():
     pass
 
 
+def keyboard_overlap() -> int:
+  """Pixels of the app hidden by the on-screen keyboard (0 on a PC).
+
+  Kivy's window on Android doesn't shrink for the keyboard, so measure it: the
+  part of the app's area below the visible frame is under the keyboard."""
+  if platform != "android":
+    return 0
+  try:
+    from jnius import autoclass
+    Rect = autoclass("android.graphics.Rect")
+    window = android_activity().getWindow()
+    visible = Rect()
+    window.getDecorView().getWindowVisibleDisplayFrame(visible)
+    content = Rect()
+    window.findViewById(0x01020002).getGlobalVisibleRect(content)  # android.R.id.content
+    app_bottom = content.top + int(Window.height)
+    overlap = app_bottom - visible.bottom
+    return overlap if overlap > dp(80) else 0  # ignore small differences (bars)
+  except Exception:  # noqa: BLE001
+    return 0
+
+
 def service_folder() -> str:
   return os.environ.get("ANDROID_PRIVATE") or App.get_running_app().user_data_dir
 
@@ -446,7 +475,7 @@ class ServersScreen(Screen):
 
     self.btn_resume = Button(text="", size_hint_y=None, height=0, opacity=0,
                              markup=True, background_color=(0.2, 0.55, 0.25, 1))
-    self.btn_resume.bind(on_press=lambda *_: app.show_chat())
+    self.btn_resume.bind(on_press=lambda *_: app.open_connected())
     root.add_widget(self.btn_resume)
 
     self.btn_update = Button(text="", size_hint_y=None, height=0, opacity=0,
@@ -461,7 +490,7 @@ class ServersScreen(Screen):
     scroll = ScrollView(do_scroll_x=False)
     scroll.add_widget(self.list)
     root.add_widget(scroll)
-    root.add_widget(Label(text="Tap a server to chat · ... for details",
+    root.add_widget(Label(text="Tap a server to chat · green = connected · ... for details",
                           size_hint_y=None, height=dp(28), color=(0.6, 0.6, 0.6, 1),
                           font_size=sp(13)))
     self.add_widget(root)
@@ -501,12 +530,19 @@ class ServersScreen(Screen):
       self.btn_update.disabled = True
 
   def update_resume(self):
-    chat = self.app.chat
-    if chat.client:
-      self.btn_resume.text = f"Connected to {escape_markup(chat.title)} · open chat"
+    live = self.app.connected_chats()
+    if len(live) == 1:
+      self.btn_resume.text = f"Connected to {escape_markup(live[0].title)} · open chat"
+    elif live:
+      self.btn_resume.text = f"Connected to {len(live)} servers · open a chat"
+    if live:
       self.btn_resume.height, self.btn_resume.opacity = dp(46), 1
     else:
       self.btn_resume.height, self.btn_resume.opacity = 0, 0
+    keys = sorted(c.key for c in live)
+    if keys != getattr(self, "shown_live", None):
+      self.shown_live = keys
+      self.render()
 
   def render(self):
     self.list.clear_widgets()
@@ -528,6 +564,8 @@ class ServersScreen(Screen):
                        f"  {res['ping']}ms", GREY)
       row = BoxLayout(size_hint_y=None, height=dp(64), spacing=dp(4))
       main = LeftButton(text=f"{colored(name)}\n{line2}", font_size=sp(16))
+      if self.app.is_connected(key):  # green rows: servers you're on
+        main.background_color = (0.45, 1.6, 0.55, 1)
       main.bind(on_press=lambda *_a, s=server: self.app.open_chat(s))
       row.add_widget(main)
       row.add_widget(small_button("...", lambda s=server: self.server_menu(s),
@@ -646,11 +684,12 @@ class WhisperTab:
 
 class ChatScreen(Screen):
 
-  def __init__(self, app: "JKAApp", **kw):
-    super().__init__(name="chat", **kw)
+  def __init__(self, app: "JKAApp", server: dict, **kw):
+    self.key = key_of(server)
+    super().__init__(name="chat:" + self.key, **kw)
     self.app = app
-    self.server: dict | None = None
-    self.title = ""
+    self.server: dict = dict(server)
+    self.title = server.get("name") or self.key
     self.events: queue.Queue = queue.Queue()
     self.status_ev = None
     self.btn_connect: Button | None = None
@@ -723,6 +762,7 @@ class ChatScreen(Screen):
     root.add_widget(send_row)
     self.add_widget(root)
 
+    self.lbl_title.text = escape_markup(self.title)
     self.select_tab("chat")
     self.layout_top()
     Window.bind(width=lambda *_: self.layout_top())
@@ -730,10 +770,10 @@ class ChatScreen(Screen):
 
   @property
   def client(self):
-    """The link while connected/connecting (None otherwise); it offers the same
-    say / tell / players() / client_num / entered as a JKAClient."""
+    """This server's connection while connected/connecting (None otherwise); it
+    offers the same say / tell / players() / client_num / entered as a JKAClient."""
     link = self.app.link
-    return link if link is not None and link.active else None
+    return link.view(self.key) if link is not None and link.active(self.key) else None
 
   # ----- top bar: all buttons when wide, a menu when narrow -----
   def layout_top(self):
@@ -766,6 +806,9 @@ class ChatScreen(Screen):
     options = []
     if not is_wide():
       options += [(self.connect_text, self.toggle_connect), ("Refresh", self.refresh)]
+    others = [c for c in self.app.connected_chats() if c is not self]
+    if others:
+      options.append(("Switch server", self.app.open_connected))
     options += [("Change name", self.ask_rename), ("Settings", self.app.show_settings)]
     choice_popup(self.title or "Chat", options)
 
@@ -829,16 +872,6 @@ class ChatScreen(Screen):
     return f"* {name} ({tab.unread})" if tab.unread else name
 
   # ----- connection (through the Hub: the service on the phone) -----
-  def open_server(self, server):
-    if self.client and self.server and key_of(self.server) == key_of(server):
-      return
-    if self.server and key_of(self.server) != key_of(server):
-      self.clear_logs()
-    self.server = server
-    self.title = server.get("name") or key_of(server)
-    self.lbl_title.text = escape_markup(self.title)
-    self.status_players, self.status_info = [], {}
-    self.connect()
 
   def clear_logs(self):
     self.log_chat.clear()
@@ -846,8 +879,6 @@ class ChatScreen(Screen):
       self.close_whisper(key)
 
   def connect(self):
-    if not self.server:
-      return
     server = self.server
     name = self.app.settings.get("name") or "Padawan"
     self.set_connect_text("Leave")
@@ -883,7 +914,7 @@ class ChatScreen(Screen):
 
   def disconnect(self, wait=0):
     if self.app.link:
-      self.app.link.disconnect(wait)
+      self.app.link.disconnect(self.key, wait)
 
   def toggle_connect(self):
     if self.client:
@@ -906,8 +937,6 @@ class ChatScreen(Screen):
     self.lbl_status.text = tinted(text, color)
 
   def refresh_status(self):
-    if not self.server:
-      return
     host, port = self.server["host"], self.server["port"]
 
     def work():
@@ -934,8 +963,6 @@ class ChatScreen(Screen):
       self.render_players()
     elif kind == "state":
       self.on_state(payload)
-    elif kind == "snapshot":
-      self.on_snapshot(payload)
     elif kind == "status":
       self.set_status(payload)
     elif kind == "sys":
@@ -967,16 +994,10 @@ class ChatScreen(Screen):
     elif kind == "disconnected":
       info = payload if isinstance(payload, dict) else {"reason": payload, "user": False}
       self.on_disconnected(info.get("reason"), info.get("user"), replay)
-    elif kind == "link_lost":
-      self.app.on_link_lost()
 
   def on_state(self, st):
     active = bool(st.get("active"))
     self.set_connect_text("Leave" if active else "Connect")
-    if st.get("server") and not self.server:
-      self.server = st["server"]
-      self.title = self.server.get("name") or key_of(self.server)
-      self.lbl_title.text = escape_markup(self.title)
     if active and not self.status_ev:
       self.status_ev = Clock.schedule_interval(lambda _dt: self.refresh_status(),
                                                STATUS_REFRESH_S)
@@ -989,10 +1010,6 @@ class ChatScreen(Screen):
   def on_snapshot(self, snap):
     """The app (re)attached to a running Hub: rebuild the chat from its history."""
     st = snap.get("state") or {}
-    if st.get("server"):
-      self.server = st["server"]
-      self.title = self.server.get("name") or key_of(self.server)
-      self.lbl_title.text = escape_markup(self.title)
     self.clear_logs()
     for kind, payload in snap.get("history", []):
       self.handle(kind, payload, replay=True)
@@ -1175,6 +1192,15 @@ class ChatScreen(Screen):
         self.app.vibrate()
 
   # ----- sending -----
+  def styled(self, text: str, whisper: bool) -> str:
+    """Your message with your prefix/suffix (Settings), within the game's limit."""
+    if whisper and not self.app.setting("affix_whispers"):
+      return text
+    pre = self.app.setting("msg_prefix") or ""
+    suf = self.app.setting("msg_suffix") or ""
+    room = max(1, MAX_SAY - len(pre) - len(suf))
+    return f"{pre}{text[:room]}{suf}"
+
   def send(self):
     text = self.inp_msg.text.strip()
     if not text or not self.client:
@@ -1185,9 +1211,9 @@ class ChatScreen(Screen):
       if cid is None:
         tab.log.add(tinted(f"{plain(tab.name)} is not on the server right now.", RED))
         return
-      self.client.tell(cid, text)  # the Hub echoes it back as "sent"
+      self.client.tell(cid, self.styled(text, True))  # the Hub echoes it as "sent"
     else:
-      self.client.say(text, team=(self.btn_team.state == "down"))
+      self.client.say(self.styled(text, False), team=(self.btn_team.state == "down"))
     self.inp_msg.text = ""
     self.focus_input()
 
@@ -1262,6 +1288,27 @@ class SettingsScreen(Screen):
     self.section("Chat")
     self.switch_row("Show server messages", "show_server_msgs")
 
+    self.section("Your messages", "Added before / after every message you send, "
+                 "e.g. a color code like ^5. Leave empty for none.")
+    preview = WrapLabel(text="", markup=True, padding=(dp(2), dp(4)))
+
+    def show_preview(*_):
+      sample = (app.setting("msg_prefix") or "") + "hello there" + \
+          (app.setting("msg_suffix") or "")
+      preview.text = tinted("Preview: ", GREY) + colored(sample)
+    for key, label in (("msg_prefix", "Prefix"), ("msg_suffix", "Suffix")):
+      row = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(6))
+      row.add_widget(Label(text=label, size_hint_x=None, width=dp(70),
+                           halign="left", valign="middle", font_size=sp(16)))
+      inp = TextInput(text=app.setting(key) or "", multiline=False, font_size=sp(16),
+                      write_tab=False)
+      inp.bind(text=lambda _i, v, key=key: (app.set_setting(key, v[:40]), show_preview()))
+      row.add_widget(inp)
+      self.box.add_widget(row)
+    self.switch_row("Also in whispers", "affix_whispers")
+    show_preview()
+    self.box.add_widget(preview)
+
     self.section("Notifications", "While the app is minimized or the screen is off.")
     self.switch_row("Whispers", "notify_whispers")
     self.switch_row("Public & team chat", "notify_chat")
@@ -1316,27 +1363,40 @@ class JKAApp(App):
     Window.bind(on_keyboard=self.on_key)
     self.link = None
     self.link_waiters: list = []
+    self.chats: dict[str, ChatScreen] = {}
+    self.events: queue.Queue = queue.Queue()
     data = self.user_data_dir
     self.servers_file = os.path.join(data, "servers.json")
     self.settings_file = os.path.join(data, "chat.json")
     self.settings = load_json(self.settings_file, {})
     self.load_servers()
     self.sm = ScreenManager(transition=NoTransition())
-    self.chat = ChatScreen(self)
     self.servers_screen = ServersScreen(self)
     self.settings_screen = SettingsScreen(self)
     self.sm.add_widget(self.servers_screen)
-    self.sm.add_widget(self.chat)
     self.sm.add_widget(self.settings_screen)
     self.sm.current = "servers"
     self.back_to = "servers"
+    # the screens sit above a spacer as tall as the on-screen keyboard
+    root = BoxLayout(orientation="vertical")
+    root.add_widget(self.sm)
+    self.kb_spacer = Widget(size_hint_y=None, height=0)
+    root.add_widget(self.kb_spacer)
+    if platform == "android":
+      Clock.schedule_interval(self.watch_keyboard, 0.25)
+    Clock.schedule_interval(self.pump, 0.1)
     if platform == "android":
       self.attach_service()  # the service may still be running (app was closed)
     else:
       self.use_local_link()
     self.update = None
     Clock.schedule_once(lambda *_: self.check_update(), UPDATE_CHECK_DELAY_S)
-    return self.sm
+    return root
+
+  def watch_keyboard(self, _dt):
+    h = keyboard_overlap()
+    if abs(self.kb_spacer.height - h) > 1:
+      self.kb_spacer.height = h
 
   # ----- update notice -----
   def check_update(self):
@@ -1385,7 +1445,7 @@ class JKAApp(App):
     save_json(self.settings_file, self.settings)
 
   def setting(self, key):
-    return self.settings.get(key, DEFAULT_SETTINGS.get(key))
+    return self.settings.get(key, APP_DEFAULTS.get(key, DEFAULT_SETTINGS.get(key)))
 
   def hub_settings(self) -> dict:
     return {k: self.setting(k) for k in DEFAULT_SETTINGS}
@@ -1396,8 +1456,56 @@ class JKAApp(App):
       self.link.set_settings(self.hub_settings())
 
   # ----- the Hub: background service on the phone, in-app on a PC -----
-  def on_link_event(self, kind, payload):  # any thread
-    self.chat.events.put((kind, payload))
+  def on_link_event(self, kind, payload, key=None):  # any thread
+    self.events.put((kind, payload, key))
+
+  def pump(self, _dt):
+    try:
+      while True:
+        kind, payload, key = self.events.get_nowait()
+        self.route(kind, payload, key)
+    except queue.Empty:
+      pass
+
+  def route(self, kind, payload, key):
+    if kind == "link_lost":
+      self.on_link_lost()
+    elif kind == "snapshot":
+      for skey, snap in (payload.get("sessions") or {}).items():
+        server = (snap.get("state") or {}).get("server")
+        chat = self.chats.get(skey) or (self.chat_for(server) if server else None)
+        if chat:
+          chat.on_snapshot(snap)
+      self.servers_screen.update_resume()
+    elif key:
+      chat = self.chats.get(key)
+      if chat is None and kind == "state" and (payload or {}).get("server"):
+        chat = self.chat_for(payload["server"])
+      if chat:
+        chat.handle(kind, payload)
+
+  # ----- chat screens: one per server -----
+  def chat_for(self, server) -> "ChatScreen":
+    key = key_of(server)
+    chat = self.chats.get(key)
+    if chat is None:
+      chat = self.chats[key] = ChatScreen(self, server)
+      self.sm.add_widget(chat)
+    return chat
+
+  def is_connected(self, key) -> bool:
+    return bool(self.link is not None and self.link.active(key))
+
+  def connected_chats(self) -> list:
+    return [c for k, c in self.chats.items() if self.is_connected(k)]
+
+  def open_connected(self):
+    """Opens the chat you're on, or lets you pick when you're on several."""
+    live = self.connected_chats()
+    if len(live) == 1:
+      self.show_chat(live[0])
+    elif live:
+      choice_popup("Open chat", [(c.title, lambda c=c: self.show_chat(c)) for c in live])
 
   def use_local_link(self, notifier=None):
     self.link = LocalLink(self.on_link_event, notifier)
@@ -1444,8 +1552,9 @@ class JKAApp(App):
     Clock.schedule_interval(poll, 0.3)
 
   def _fallback_local(self):
-    self.chat.sys("Background service unavailable: the chat stays connected only "
-                  "while the app is open.")
+    for chat in self.chats.values():
+      chat.sys("Background service unavailable: the chat stays connected only "
+               "while the app is open.")
     waiters, self.link_waiters = self.link_waiters, []
     self.use_local_link()
     for fn in waiters:
@@ -1454,19 +1563,23 @@ class JKAApp(App):
   def on_link_lost(self):
     """The service ended (you left the server) or died."""
     self.link = None
-    self.chat.set_connect_text("Connect")
-    if self.chat.status_ev:
-      self.chat.status_ev.cancel()
-      self.chat.status_ev = None
+    for chat in self.chats.values():
+      chat.set_connect_text("Connect")
+      if chat.status_ev:
+        chat.status_ev.cancel()
+        chat.status_ev = None
     self.servers_screen.update_resume()
 
   # ----- navigation -----
   def open_chat(self, server):
-    self.chat.open_server(server)
-    self.show_chat()
+    """Opens this server's chat and joins it (other servers stay connected)."""
+    chat = self.chat_for(server)
+    if not chat.client:
+      chat.connect()
+    self.show_chat(chat)
 
-  def show_chat(self):
-    self.sm.current = "chat"
+  def show_chat(self, chat):
+    self.sm.current = chat.name
 
   def show_servers(self):
     self.sm.current = "servers"
@@ -1483,7 +1596,7 @@ class JKAApp(App):
       if self.sm.current == "settings":
         self.go_back()
         return True
-      if self.sm.current == "chat":
+      if self.sm.current.startswith("chat:"):
         self.show_servers()
         return True
     return False
@@ -1512,7 +1625,7 @@ class JKAApp(App):
     # On the phone the service stays connected (tap its notification to come
     # back, Leave to end it). In-app (PC) the connection ends with the app.
     if isinstance(self.link, LocalLink):
-      self.link.disconnect(wait=1.5)
+      self.link.disconnect_all(wait=STOP_GRACE + 0.5)
     elif self.link:
       self.link.set_visible(False)
       self.link.close()

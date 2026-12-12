@@ -471,6 +471,7 @@ PACKET_INTERVAL = 0.05
 RESEND_INTERVAL = 3.0
 CONNECT_TRIES = 5
 TIMEOUT = 30.0
+STOP_GRACE = 4.0  # seconds a stopped connection may take to finish joining, to then leave cleanly
 
 
 class JKAClient(threading.Thread):
@@ -588,8 +589,18 @@ class JKAClient(threading.Thread):
     last_send = 0.0
     last_recv = time.monotonic()
     self._emit("status", f"Connecting to {self.host}:{self.port}...")
-    while not self._stop.is_set():
+    stop_by = None
+    while True:
       now = time.monotonic()
+      if self._stop.is_set():
+        # Leaving halfway through joining would leave a "phantom" player on the
+        # server until it times out: finish joining (a few seconds at most) so
+        # run() can send a proper disconnect.
+        if self.state == "challenging" or (self.state == "connected" and self.have_gamestate):
+          break
+        stop_by = stop_by or now + STOP_GRACE
+        if now > stop_by:
+          break
       if self.state in ("challenging", "connecting"):
         if now - last_send >= RESEND_INTERVAL:
           if tries >= CONNECT_TRIES:
@@ -1414,8 +1425,10 @@ class ChatApp:
   def _start_client(self, host, port, name):
     self.user_stopped = False
     self.target = (host, port)
-    self.client = JKAClient(host, port, name,
-                            lambda k, t: self.events.put((k, t)))
+    self.client = JKAClient(host, port, name, None)
+    # each event carries its connection, so a late one from an old connection
+    # can't be taken for the current one's
+    self.client.on_event = lambda k, t, c=self.client: self.events.put((k, t, c))
     self.client.start()
     self.btn_connect.config(text="Disconnect")
     self._append(f"Connecting to {host}:{port} as {name}...", style="sys")
@@ -1497,7 +1510,13 @@ class ChatApp:
   def _pump_events(self):
     try:
       while True:
-        kind, payload = self.events.get_nowait()
+        item = self.events.get_nowait()
+        kind, payload = item[0], item[1]
+        if len(item) > 2:  # from a connection
+          if item[2] is not self.client:
+            continue  # an old connection winding down
+          if self.user_stopped and kind != "disconnected":
+            continue  # you left: it's only finishing its goodbye
         self._handle_event(kind, payload)
     except queue.Empty:
       pass
@@ -1843,7 +1862,7 @@ class ChatApp:
     if self.client:
       self.user_stopped = True
       self.client.stop()
-      self.client.join(1.5)
+      self.client.join(STOP_GRACE + 0.5)  # long enough to leave the server cleanly
       self.client = None
     self._release_server()
     self.root.destroy()

@@ -59,15 +59,22 @@ The phone app has the same server list, chat, whisper tabs, client IDs and click
 names as the PC version, and connects to the game server directly (no PC needed). Its
 code is in [`android/`](android/) and it uses the same network code (`jka_chat.py`).
 
-- **Stays connected when minimized:** the connection runs in a background service
-  (Android shows a small "JKA Chat" notification while it runs; it goes away when you
-  leave the server). While minimized it sends one packet a second instead of twenty, so
-  other players see a high ping.
+- **Several servers at once:** each server has its own chat screen. Connected servers
+  show green in the list; the green bar (or **Switch server** in a chat's Menu) jumps
+  between them. **Leave** leaves only that server.
+- **Stays connected when minimized:** the connections run in a background service.
+  Android shows a "Connected" notification while it runs: expand it to read the latest
+  chat. It goes away when you leave the last server. While minimized the app sends one
+  packet a second instead of twenty, so other players see a high ping.
 - **Notifications** for whispers (on by default) and for public/team chat (off by
-  default), with the phone's default sound or any of the phone's own sounds, also per
-  server. **Settings** has the switches, the sounds and a link to Android's own
-  notification settings for the app. Android 13+ asks once to allow notifications.
+  default); expand one to see the conversation or the recent lines. They use the
+  phone's default sound or any of the phone's own sounds, also per server. **Settings**
+  has the switches, the sounds and a link to Android's own notification settings for
+  the app. Android 13+ asks once to allow notifications.
+- **Your messages:** an optional prefix and suffix (Settings) added to everything you
+  send, for example a color code such as `^5`; on or off for whispers.
 - **Change name** (in the chat's Menu) renames you on the server without reconnecting.
+- The message box stays above the on-screen keyboard.
 - Fits narrow screens such as the Galaxy Z Fold cover screen: there, the extra buttons
   move into a **Menu** button.
 

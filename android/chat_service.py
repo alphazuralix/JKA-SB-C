@@ -17,6 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from hub import Hub  # noqa: E402
+from jka_chat import STOP_GRACE  # noqa: E402
 from link import LinkServer  # noqa: E402
 
 IDLE_EXIT_S = 5      # leave this long after the last disconnect
@@ -60,7 +61,7 @@ def main():
       if time.monotonic() - idle_since > IDLE_EXIT_S:
         break
   finally:
-    hub.disconnect(wait=1.5)
+    hub.disconnect_all(wait=STOP_GRACE + 1)
     if wakelock.isHeld():
       wakelock.release()
     server.close()
