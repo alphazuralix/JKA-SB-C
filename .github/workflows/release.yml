@@ -63,13 +63,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # buildozer would install the newest build-tools, even a release candidate it
+      # cannot download. Prepare its SDK folder with stable versions instead (using
+      # the runner's own up-to-date sdkmanager); buildozer.spec sets skip_update.
+      - name: Prepare Android SDK
+        run: |
+          SDK="$HOME/.buildozer/android/platform/android-sdk"
+          mkdir -p "$SDK"
+          # the command-line tools buildozer itself expects at tools/bin/sdkmanager
+          curl -sSLo /tmp/clt.zip https://dl.google.com/android/repository/commandlinetools-linux-6514223_latest.zip
+          unzip -q /tmp/clt.zip -d "$SDK"
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --sdk_root="$SDK" --licenses > /dev/null
+          "$SDKM" --sdk_root="$SDK" "build-tools;34.0.0" "platforms;android-34" "platform-tools" > /dev/null
+          ls "$SDK" "$SDK/build-tools"
+          chmod -R a+rwX "$HOME/.buildozer"
+
       - name: Build APK in Kivy's official buildozer image
         run: |
           cp jka_chat.py android/
           chmod -R a+rwX android   # the image runs as its own user
           IMAGE=ghcr.io/kivy/buildozer:latest
           docker pull "$IMAGE" || { IMAGE=kivy/buildozer:latest; docker pull "$IMAGE"; }
-          docker run --rm -v "$PWD/android":/home/user/hostcwd "$IMAGE" android debug
+          docker run --rm -v "$HOME/.buildozer":/home/user/.buildozer \
+            -v "$PWD/android":/home/user/hostcwd "$IMAGE" android debug
           mkdir out
           cp android/bin/*.apk out/JKA-Chat-Android.apk
 
