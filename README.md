@@ -121,6 +121,8 @@ request to `api.github.com` and nothing else. You can also follow new releases w
 - **Refresh** button (or F5) re-queries the server and reloads the server list;
   auto-reconnect if the connection drops
 - **Rename** while connected (the button next to your name, or Enter in the name box)
+- **Style...:** an optional prefix and suffix added to everything you send, for example a
+  color code such as `^5`; on or off for whispers
 - **One connection per server** on a PC: a second chat window or program can't join a
   server you're already on, and it warns you when your name is already on the server
   (e.g. you on your phone), since the server would then rename one of you

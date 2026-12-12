@@ -471,6 +471,7 @@ PACKET_INTERVAL = 0.05
 RESEND_INTERVAL = 3.0
 CONNECT_TRIES = 5
 TIMEOUT = 30.0
+MAX_SAY = 149  # the game's chat line limit
 STOP_GRACE = 4.0  # seconds a stopped connection may take to finish joining, to then leave cleanly
 
 
@@ -498,13 +499,13 @@ class JKAClient(threading.Thread):
     text = text.replace('"', "'").replace("\n", " ").replace("\r", " ").strip()
     if text:
       # JA+ takes only the first word of a quoted say, so send it bare.
-      self.command(f"{'say_team' if team else 'say'} {text[:149]}")
+      self.command(f"{'say_team' if team else 'say'} {text[:MAX_SAY]}")
 
   def tell(self, client_id: int, text: str):
     """Whispers to one player by client number."""
     text = text.replace('"', "'").replace("\n", " ").replace("\r", " ").strip()
     if text:
-      self.command(f"tell {int(client_id)} {text[:149]}")
+      self.command(f"tell {int(client_id)} {text[:MAX_SAY]}")
 
   def rename(self, name: str):
     """Changes our player name while connected (the game's userinfo update)."""
@@ -1205,6 +1206,7 @@ class ChatApp:
     ttk.Checkbutton(
         top, text="Server messages", variable=self.var_server_msgs
     ).pack(side="left", padx=(8, 0))
+    ttk.Button(top, text="Style...", command=self.edit_style).pack(side="left", padx=(8, 0))
 
     status_bar = tk.Frame(self.root, bg=DARK_BG, padx=10, pady=4)
     status_bar.pack(fill="x", padx=10)
@@ -1316,7 +1318,72 @@ class ChatApp:
 
   def _update_count(self):
     n = len(self.var_msg.get())
-    self.lbl_count.config(text=f"{n}/149", foreground="red" if n > 149 else "gray")
+    room = self._room(bool(self._current_whisper()))
+    self.lbl_count.config(text=f"{n}/{room}", foreground="red" if n > room else "gray")
+
+  # ---------- your message style: prefix / suffix ----------
+  def _affix(self, whisper: bool) -> tuple[str, str]:
+    if whisper and not self.settings.get("affix_whispers", True):
+      return "", ""
+    return self.settings.get("msg_prefix", ""), self.settings.get("msg_suffix", "")
+
+  def _room(self, whisper: bool) -> int:
+    pre, suf = self._affix(whisper)
+    return max(1, MAX_SAY - len(pre) - len(suf))
+
+  def styled(self, text: str, whisper: bool) -> str:
+    """Your message with your prefix/suffix, within the game's limit."""
+    pre, suf = self._affix(whisper)
+    return f"{pre}{text[:self._room(whisper)]}{suf}"
+
+  def edit_style(self):
+    """Prefix / suffix added to every message you send (e.g. a color code)."""
+    win = tk.Toplevel(self.root)
+    win.title("Your message style")
+    win.transient(self.root)
+    win.resizable(False, False)
+    body = ttk.Frame(win, padding=12)
+    body.pack(fill="both", expand=True)
+    ttk.Label(body, text="Added before / after every message you send, e.g. a color "
+              "code like ^5.\nLeave empty for none.").grid(row=0, column=0, columnspan=2,
+                                                          sticky="w", pady=(0, 8))
+    var_pre = tk.StringVar(value=self.settings.get("msg_prefix", ""))
+    var_suf = tk.StringVar(value=self.settings.get("msg_suffix", ""))
+    var_wh = tk.BooleanVar(value=self.settings.get("affix_whispers", True))
+    for row, (label, var) in enumerate((("Prefix", var_pre), ("Suffix", var_suf)), 1):
+      ttk.Label(body, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8))
+      ttk.Entry(body, textvariable=var, width=30).grid(row=row, column=1, sticky="we",
+                                                      pady=2)
+    ttk.Checkbutton(body, text="Also in whispers", variable=var_wh).grid(
+        row=3, column=1, sticky="w", pady=(4, 4))
+    preview = tk.Text(body, height=1, width=40, bg=DARK_BG, fg="#FFFFFF", bd=0,
+                      font=(MONO_FONT, 10), padx=6, pady=4)
+    for code, color in Q3_COLORS.items():
+      preview.tag_configure(f"c_{code}", foreground=color)
+    preview.grid(row=4, column=0, columnspan=2, sticky="we", pady=(4, 8))
+
+    def show(*_):
+      preview.config(state="normal")
+      preview.delete("1.0", "end")
+      for seg, tags in self._colored(var_pre.get() + "hello there" + var_suf.get()):
+        preview.insert("end", seg, tags)
+      preview.config(state="disabled")
+    var_pre.trace_add("write", show)
+    var_suf.trace_add("write", show)
+    show()
+
+    def save():
+      self.settings.update({"msg_prefix": var_pre.get()[:40],
+                            "msg_suffix": var_suf.get()[:40],
+                            "affix_whispers": var_wh.get()})
+      self._save_settings()
+      self._update_count()
+      win.destroy()
+    buttons = ttk.Frame(body)
+    buttons.grid(row=5, column=0, columnspan=2, sticky="e")
+    ttk.Button(buttons, text="Save", command=save).pack(side="left", padx=4)
+    ttk.Button(buttons, text="Cancel", command=win.destroy).pack(side="left")
+    self.style_window = win
 
   def _history_move(self, step):
     if not self.history:
@@ -1498,10 +1565,11 @@ class ChatApp:
         self._append(f"{plain_name(tab.name)} is not on the server right now.",
                      style="sys", widget=tab.text)
         return
-      self.client.tell(cid, text)
-      self._write(tab.text, [("You", "me"), (": ", "c_7")] + self._colored(text))
+      sent = self.styled(text, True)
+      self.client.tell(cid, sent)
+      self._write(tab.text, [("You", "me"), (": ", "c_7")] + self._colored(sent))
     else:
-      self.client.say(text, team=self.var_team.get())
+      self.client.say(self.styled(text, False), team=self.var_team.get())
     self.history.append(text)
     self.history = self.history[-50:]
     self.history_pos = len(self.history)
@@ -1826,6 +1894,8 @@ class ChatApp:
     self._update_target()
 
   def _update_target(self):
+    if hasattr(self, "lbl_count"):
+      self._update_count()  # whispers may have a different limit (no prefix/suffix)
     tab = self._current_whisper()
     if tab:
       self.chk_team.config(state="disabled")
