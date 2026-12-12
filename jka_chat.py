@@ -488,6 +488,8 @@ class JKAClient(threading.Thread):
     self.on_event = on_event
     self._stop = threading.Event()
     self._lock = threading.Lock()
+    # seconds between packets once in game; the phone app raises it while minimized
+    self.send_interval = PACKET_INTERVAL
     self._pending_cmds: list[str] = []
 
   # ----- public API (any thread) -----
@@ -502,6 +504,13 @@ class JKAClient(threading.Thread):
     text = text.replace('"', "'").replace("\n", " ").replace("\r", " ").strip()
     if text:
       self.command(f"tell {int(client_id)} {text[:149]}")
+
+  def rename(self, name: str):
+    """Changes our player name while connected (the game's userinfo update)."""
+    name = "".join(c for c in name if c not in '\\;"').strip()[:31]
+    if name:
+      self.name = name
+      self.command(f'userinfo "{self._userinfo(connect=False)}"')
 
   def players(self) -> dict[int, dict]:
     """Players on the server by client number: {"name", "team"} (from configstrings)."""
@@ -592,7 +601,7 @@ class JKAClient(threading.Thread):
           else:
             self._send_connect()
       elif self.state == "connected":
-        if now - last_send >= PACKET_INTERVAL:
+        if now - last_send >= self.send_interval:
           last_send = now
           self._send_packet()
         if now - last_recv > TIMEOUT:
@@ -616,7 +625,7 @@ class JKAClient(threading.Thread):
   def _send_oob(self, payload: bytes):
     self.sock.sendto(b"\xff\xff\xff\xff" + payload, self.addr)
 
-  def _userinfo(self) -> str:
+  def _userinfo(self, connect: bool = True) -> str:
     name = "".join(c for c in self.name if c not in '\\;"') or "Padawan"
     pairs = [
         ("name", name), ("rate", "25000"), ("snaps", "20"),
@@ -626,9 +635,10 @@ class JKAClient(threading.Thread):
         ("saber2", "none"), ("char_color_red", "255"),
         ("char_color_green", "255"), ("char_color_blue", "255"),
         ("teamtask", "0"), ("password", self.password),
-        ("protocol", str(PROTOCOL)), ("qport", str(self.qport)),
-        ("challenge", str(self.challenge)),
     ]
+    if connect:  # only the connect packet carries these
+      pairs += [("protocol", str(PROTOCOL)), ("qport", str(self.qport)),
+                ("challenge", str(self.challenge))]
     return "".join(f"\\{k}\\{v}" for k, v in pairs)
 
   def _send_connect(self):
@@ -948,9 +958,9 @@ except ImportError:
 
 try:
   import tkinter as tk
-  from tkinter import ttk
+  from tkinter import messagebox, ttk
 except ImportError:  # e.g. Android: only the protocol and helpers are used there
-  tk = ttk = None
+  tk = ttk = messagebox = None
 
 # Windows fonts, with common Linux fallbacks.
 MONO_FONT = "Consolas" if sys.platform == "win32" else "DejaVu Sans Mono"
@@ -964,6 +974,7 @@ CONFIG_DIR = os.path.join(
 )
 SERVERS_FILE = os.path.join(CONFIG_DIR, "servers.json")  # shared with the tracker
 CHAT_FILE = os.path.join(CONFIG_DIR, "chat.json")
+LOCK_DIR = os.path.join(CONFIG_DIR, "locks")
 PLAYER_REFRESH_MS = 10000
 RECONNECT_DELAY_MS = 15000
 MAX_CHAT_LINES = 3000
@@ -1065,7 +1076,52 @@ def plain_name(name: str) -> str:
   return strip_colors(name).strip()
 
 
+class ServerLock:
+  """Held while connected to a server, so a second chat window or program on
+  this PC can't join the same server. The OS frees it if the program dies."""
+
+  def __init__(self, host: str, port: int):
+    self.key = f"{host}:{port}"
+    safe = "".join(c if c.isalnum() or c in ".-" else "_" for c in self.key)
+    self.path = os.path.join(LOCK_DIR, f"{safe}.lock")
+    self.file = None
+
+  def acquire(self) -> bool:
+    try:
+      os.makedirs(LOCK_DIR, exist_ok=True)
+      f = open(self.path, "a+b")
+    except OSError:
+      return True  # can't check: don't block connecting
+    try:
+      if sys.platform == "win32":
+        import msvcrt
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+      else:
+        import fcntl
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+      f.close()
+      return False
+    self.file = f
+    return True
+
+  def release(self):
+    f, self.file = self.file, None
+    if not f:
+      return
+    try:
+      if sys.platform == "win32":
+        import msvcrt
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    except OSError:
+      pass
+    f.close()
+
+
 class ChatApp:
+  connected_windows: dict[str, "ChatApp"] = {}  # server -> window, in this program
 
   def __init__(self, root, server: str | None = None, autoconnect: bool = False,
                on_closed=None):
@@ -1093,6 +1149,7 @@ class ChatApp:
     self.status_info: dict = {}
     self.status_players: list[tuple[int, int, str]] = []
     self.whispers: dict[str, WhisperTab] = {}
+    self.server_lock: ServerLock | None = None
 
     self._build_ui()
     self._load_servers()
@@ -1118,9 +1175,12 @@ class ChatApp:
 
     ttk.Label(top, text="Name:").pack(side="left")
     self.var_name = tk.StringVar(value=self.settings.get("name", "Padawan"))
-    ttk.Entry(top, textvariable=self.var_name, width=20).pack(
-        side="left", padx=(4, 12)
-    )
+    ent_name = ttk.Entry(top, textvariable=self.var_name, width=20)
+    ent_name.pack(side="left", padx=(4, 4))
+    ent_name.bind("<Return>", lambda _e: self.rename() if self.client else None)
+    self.btn_rename = ttk.Button(top, text="Rename", command=self.rename,
+                                 state="disabled")
+    self.btn_rename.pack(side="left", padx=(0, 12))
 
     self.btn_connect = ttk.Button(top, text="Connect", command=self.toggle_connect)
     self.btn_connect.pack(side="left")
@@ -1309,7 +1369,7 @@ class ChatApp:
       return
     self.connect()
 
-  def connect(self):
+  def connect(self, check_name: bool = True):
     if self.reconnect_job:
       self.root.after_cancel(self.reconnect_job)
       self.reconnect_job = None
@@ -1318,8 +1378,40 @@ class ChatApp:
     except ValueError:
       self._set_status("Enter a server like 1.2.3.4:29070", "#FF5555")
       return
+    if not self._take_server(host, port):
+      return
     name = self.var_name.get().strip() or "Padawan"
     self._save_settings()
+    if not check_name:
+      self._start_client(host, port, name)
+      return
+    # A player with our name already there is probably us on another device
+    # (the phone app): joining would make the server rename one of us.
+    self.btn_connect.config(state="disabled")
+    self._set_status(f"Checking {host}:{port}...")
+
+    def work():
+      try:
+        players = query_status(host, port)["players"]
+      except Exception:  # noqa: BLE001
+        players = []
+      taken = any(plain_name(n).lower() == plain_name(name).lower()
+                  for _s, _p, n in players)
+      self.events.put(("_namecheck", (host, port, name, taken)))
+    threading.Thread(target=work, daemon=True).start()
+
+  def _after_namecheck(self, host, port, name, taken):
+    self.btn_connect.config(state="normal")
+    if taken and not messagebox.askyesno(
+        APP_NAME, f"A player named {plain_name(name)} is already on {host}:{port}, "
+        "maybe you on another device.\n\nConnect anyway? The server will give you "
+        "a different name, like \"" + plain_name(name) + " (2)\".", parent=self.root):
+      self._release_server()
+      self._set_status("Not connected: that name is already on the server")
+      return
+    self._start_client(host, port, name)
+
+  def _start_client(self, host, port, name):
     self.user_stopped = False
     self.target = (host, port)
     self.client = JKAClient(host, port, name,
@@ -1328,6 +1420,44 @@ class ChatApp:
     self.btn_connect.config(text="Disconnect")
     self._append(f"Connecting to {host}:{port} as {name}...", style="sys")
     self._schedule_status_refresh(now=True)
+
+  def _take_server(self, host, port) -> bool:
+    """One connection per server on this PC: in this program and others."""
+    key = f"{host}:{port}"
+    if self.server_lock and self.server_lock.key == key:
+      return True
+    self._release_server()
+    other = ChatApp.connected_windows.get(key)
+    if other is not None and other is not self and not other.closed:
+      messagebox.showinfo(APP_NAME, f"You're already connected to {key} in another "
+                          "chat window. Bringing it to the front.", parent=self.root)
+      other.focus()
+      return False
+    lock = ServerLock(host, port)
+    if not lock.acquire():
+      messagebox.showwarning(APP_NAME, f"You're already connected to {key} from "
+                             "another JKA Chat or Server Browser on this PC.\n\n"
+                             "Close that chat first.", parent=self.root)
+      return False
+    self.server_lock = lock
+    ChatApp.connected_windows[key] = self
+    return True
+
+  def _release_server(self):
+    if self.server_lock:
+      if ChatApp.connected_windows.get(self.server_lock.key) is self:
+        del ChatApp.connected_windows[self.server_lock.key]
+      self.server_lock.release()
+      self.server_lock = None
+
+  def rename(self):
+    """Changes your name on the server without reconnecting."""
+    name = self.var_name.get().strip()
+    if not self.client or not name:
+      return
+    self.client.rename(name)
+    self._save_settings()
+    self._append(f"Renaming to {name}...", style="sys")
 
   def refresh(self):
     """Reloads the server list and re-queries the connected server now."""
@@ -1375,7 +1505,9 @@ class ChatApp:
       self.pump_job = self.root.after(100, self._pump_events)
 
   def _handle_event(self, kind, payload):
-    if kind == "_status":
+    if kind == "_namecheck":
+      self._after_namecheck(*payload)
+    elif kind == "_status":
       self._on_status(payload)
     elif kind == "status":
       self._set_status(payload)
@@ -1383,6 +1515,7 @@ class ChatApp:
       self._restore_status()
       self._append("Connected. You are spectating; chat away.", style="sys")
       self.btn_send.config(state="normal")
+      self.btn_rename.config(state="normal")
       self.ent_msg.focus_set()
       self._render_players()
     elif kind == "map":
@@ -1413,10 +1546,12 @@ class ChatApp:
     self.client = None
     self.btn_connect.config(text="Connect", state="normal")
     self.btn_send.config(state="disabled")
+    self.btn_rename.config(state="disabled")
     if self.players_job:
       self.root.after_cancel(self.players_job)
       self.players_job = None
     if self.user_stopped:
+      self._release_server()
       self._set_status("Disconnected")
       self._append("Disconnected.", style="sys")
       return
@@ -1424,7 +1559,10 @@ class ChatApp:
     self._append(f"Disconnected: {reason or 'unknown reason'}", style="sys")
     if self.var_reconnect.get() and any(r in reason for r in RETRY_REASONS):
       self._append(f"Reconnecting in {RECONNECT_DELAY_MS // 1000}s...", style="sys")
-      self.reconnect_job = self.root.after(RECONNECT_DELAY_MS, self.connect)
+      self.reconnect_job = self.root.after(  # keeps the server lock meanwhile
+          RECONNECT_DELAY_MS, lambda: self.connect(check_name=False))
+    else:
+      self._release_server()
 
   # ---------- players ----------
   def _schedule_status_refresh(self, now=False):
@@ -1707,6 +1845,7 @@ class ChatApp:
       self.client.stop()
       self.client.join(1.5)
       self.client = None
+    self._release_server()
     self.root.destroy()
     if self.on_closed:
       self.on_closed(self)

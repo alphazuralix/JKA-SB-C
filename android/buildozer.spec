@@ -24,7 +24,11 @@ orientation = portrait
 p4a.branch = develop
 fullscreen = 0
 
-android.permissions = INTERNET, ACCESS_NETWORK_STATE, VIBRATE
+android.permissions = INTERNET, ACCESS_NETWORK_STATE, VIBRATE, WAKE_LOCK, POST_NOTIFICATIONS, FOREGROUND_SERVICE, FOREGROUND_SERVICE_REMOTE_MESSAGING
+
+# The chat connection runs in this background service (its own process) so it
+# survives while the app is minimized; Android 14 needs the service type.
+services = Chat:chat_service.py:foreground:foregroundServiceType=remoteMessaging
 android.api = 34
 # buildozer always installs the newest build-tools it sees, even a release
 # candidate its old sdkmanager cannot fetch ("Aidl not found"), and has no option

@@ -57,9 +57,19 @@ open it. Android asks once to allow installing apps from your browser or file ma
 
 The phone app has the same server list, chat, whisper tabs, client IDs and clickable
 names as the PC version, and connects to the game server directly (no PC needed). Its
-code is in [`android/main.py`](android/main.py) and it uses the same network code
-(`jka_chat.py`). Android may pause the connection when the app is in the background for
-a long time; it reconnects when you come back to it.
+code is in [`android/`](android/) and it uses the same network code (`jka_chat.py`).
+
+- **Stays connected when minimized:** the connection runs in a background service
+  (Android shows a small "JKA Chat" notification while it runs; it goes away when you
+  leave the server). While minimized it sends one packet a second instead of twenty, so
+  other players see a high ping.
+- **Notifications** for whispers (on by default) and for public/team chat (off by
+  default), with the phone's default sound or any of the phone's own sounds, also per
+  server. **Settings** has the switches, the sounds and a link to Android's own
+  notification settings for the app. Android 13+ asks once to allow notifications.
+- **Change name** (in the chat's Menu) renames you on the server without reconnecting.
+- Fits narrow screens such as the Galaxy Z Fold cover screen: there, the extra buttons
+  move into a **Menu** button.
 
 To try the phone layout on a PC: `pip install kivy`, then `python android/main.py`.
 
@@ -103,6 +113,10 @@ request to `api.github.com` and nothing else. You can also follow new releases w
   (starts your message with `@name`)
 - **Refresh** button (or F5) re-queries the server and reloads the server list;
   auto-reconnect if the connection drops
+- **Rename** while connected (the button next to your name, or Enter in the name box)
+- **One connection per server** on a PC: a second chat window or program can't join a
+  server you're already on, and it warns you when your name is already on the server
+  (e.g. you on your phone), since the server would then rename one of you
 
 **Updates**
 - When a newer release is out, a blue **Update to vX** button appears in the toolbar
