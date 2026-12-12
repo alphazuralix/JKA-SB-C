@@ -8,3 +8,4 @@ dist/
 android/.buildozer/
 android/bin/
 android/jka_chat.py
+!android/buildozer.spec
