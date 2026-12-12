@@ -107,6 +107,27 @@ jobs:
           mkdir ../out
           cp bin/*.apk ../out/JKA-Chat-Android.apk
 
+      # Re-sign with the project's own key (repository secrets), so every release
+      # has the same signature and Android installs a new version over the old one.
+      # Without the secrets (e.g. in a fork) the APK keeps its throwaway debug key.
+      - name: Sign APK
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::warning::No signing secrets; the APK keeps its debug signature."
+            exit 0
+          fi
+          BT="$HOME/.buildozer/android/platform/android-sdk/build-tools/34.0.0"
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.p12"
+          "$BT/zipalign" -p -f 4 out/JKA-Chat-Android.apk "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" sign --ks "$RUNNER_TEMP/release.p12" --ks-type PKCS12 \
+            --ks-key-alias jkachat --ks-pass env:KEYSTORE_PASSWORD --v4-signing-enabled false \
+            --out out/JKA-Chat-Android.apk "$RUNNER_TEMP/aligned.apk"
+          rm -f "$RUNNER_TEMP/release.p12" "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" verify --print-certs out/JKA-Chat-Android.apk | grep -i "sha-256"
+
       - uses: actions/upload-artifact@v4
         with:
           name: android

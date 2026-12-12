@@ -63,6 +63,16 @@ a long time; it reconnects when you come back to it.
 
 To try the phone layout on a PC: `pip install kivy`, then `python android/main.py`.
 
+From v1.3.0 on, every APK is signed with the same project key, so a new version installs
+over the old one. Its certificate's SHA-256 fingerprint is:
+
+```
+6B:F0:97:1A:BD:91:CE:1F:33:AA:EC:6D:24:9C:60:5C:44:04:BC:E0:26:CA:6D:7E:2B:8C:54:9A:48:5C:0A:EA
+```
+
+You can check it with `apksigner verify --print-certs JKA-Chat-Android.apk`. v1.2.0 was
+signed with a throwaway key: uninstall it once before installing v1.3.0 or later.
+
 ## Features
 
 **Server browser**

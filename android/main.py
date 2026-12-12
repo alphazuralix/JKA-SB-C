@@ -7,7 +7,7 @@ repo on a PC, it is picked up from the parent folder.
 """
 from __future__ import annotations
 
-__version__ = "1.2.0"  # read by buildozer for the APK version
+__version__ = "1.3.0"  # read by buildozer for the APK version
 
 import json
 import os
