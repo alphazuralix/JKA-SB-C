@@ -21,6 +21,9 @@ fullscreen = 0
 
 android.permissions = INTERNET, ACCESS_NETWORK_STATE, VIBRATE
 android.api = 34
+# Pin a stable build-tools: by default buildozer picks the newest, which can be a
+# release candidate its sdkmanager cannot install (then "Aidl not found").
+android.build_tools_version = 34.0.0
 android.minapi = 24
 android.archs = arm64-v8a, armeabi-v7a
 android.accept_sdk_license = True
